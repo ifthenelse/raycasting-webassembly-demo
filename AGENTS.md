@@ -49,3 +49,17 @@ Goal: fast PR feedback, minimal wasted runner minutes, no loss of safety. Applie
 - **Hygiene**: `timeout-minutes` on every job, least-privilege `permissions`, actions pinned to commit SHAs.
 - **After changes**: update the ruleset's required status checks if job names or matrix entries changed (a job skipped by `if` counts as passed), then re-measure and report before/after run time and minutes per merged PR.
 <!-- hardening:ci:end -->
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for ifthenelse/raycasting-webassembly-demo (via `gh`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary (needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
