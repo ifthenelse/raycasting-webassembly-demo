@@ -20,10 +20,10 @@
   "devDependencies": {
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "prettier": "^3.10.3",
     "prettier-plugin-svelte": "^4.1.1",
-    "puppeteer": "^25.15.0",
+    "puppeteer": "^26.2.0",
     "svelte": "^5.57.2",
     "vite": "^8.4.4"
   },
