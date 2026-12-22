@@ -21,7 +21,7 @@
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
-    "prettier": "^3.9.10",
+    "prettier": "^3.10.3",
     "prettier-plugin-svelte": "^4.1.1",
     "puppeteer": "^26.2.0",
     "svelte": "^5.57.2",
