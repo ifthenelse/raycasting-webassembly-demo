@@ -18,7 +18,7 @@ Prerequisites
 
 - Rust toolchain with the `wasm32-unknown-unknown` target installed:
   `rustup target add wasm32-unknown-unknown`
-- `wasm-pack` (https://rustwasm.github.io/wasm-pack/installer/)
+- `wasm-pack` (https://wasm-bindgen.github.io/wasm-pack/installer/)
 - Node.js and npm
 
 Install
