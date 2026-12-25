@@ -78,9 +78,10 @@ Add a sprite to the world.
 - `orientation_x`: X component of orientation vector (will be normalized)
 - `orientation_y`: Y component of orientation vector (will be normalized)
 - `num_frames`: Number of directional frames (typically 8)
-  - `3` means a wall-mounted sprite: side, three-quarter and front view, drawn with the wall on the
-    left. The renderer mirrors them when the wall is on the right. `assets/lamp-wall.webp` uses this
-    layout (3 frames of 512×1024 px).
+  - `3` means a wall-mounted sprite made of three parts, each drawn as a panel in the 3D scene: the
+    plate, flat on the wall; the arm, sticking straight out of the wall, with the wall at the left
+    edge of its frame; and the lantern at the end of the arm, which always faces the player. Place
+    the sprite on the wall face. `assets/lamp-wall.webp` uses this layout (3 frames of 512×1024 px).
 - `height`: Sprite height in world units (e.g., 0.8 for wall lamps)
 
 **Example:**
@@ -130,18 +131,15 @@ The system calculates which frame to display based on:
 
 ## Transparency
 
-The sprite renderer uses a luminance threshold to determine transparency:
-
-- Pixels with RGB values all below 10 are considered transparent
-- For better transparency, use alpha channel in sprite atlases
-- The renderer can be modified to check the alpha channel if needed
+The renderer blends sprites with the alpha channel of the atlas, so soft edges and glows work. In an
+atlas with no transparent pixel at all, pixels with RGB values of 10 or less become transparent.
 
 ## Performance Considerations
 
 - Sprites are sorted by distance (far to near) for correct depth ordering
 - Each sprite is only rendered if in front of the camera (transform_y > 0)
 - Column-by-column rendering with Z-buffer checking
-- Bilinear filtering for smooth scaling
+- Bilinear filtering, with smaller copies of each texture for surfaces that are far away or slanted
 
 ## Creating Your Own Sprites
 
@@ -164,7 +162,7 @@ Front   3Q-R    Right   3Q-BR   Back    3Q-BL   Left    3Q-L
 
 The system currently uses:
 
-- `lamp-wall.png`: Wall-mounted lamp atlas (assumed 8 frames)
+- `lamp-wall.webp`: Wall-mounted lamp atlas (3 parts: plate, arm and lantern)
 - Automatic placement during map generation
 - Single sprite type (type 0)
 
@@ -201,6 +199,5 @@ To add more sprite types:
 
 **Transparency issues?**
 
-- Use pure black (RGB 0,0,0) for transparent areas
-- Or modify renderer to check alpha channel
-- Ensure sprite atlas has RGBA format
+- Use an atlas with an alpha channel
+- Without one, use pure black (RGB 0,0,0) for transparent areas

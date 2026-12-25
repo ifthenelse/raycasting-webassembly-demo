@@ -12,7 +12,7 @@ and player position; the world map can be regenerated at runtime.
 - **Automatic sprite placement** (wall lamps positioned on generated maps)
 - **Physics-based movement** with wall sliding and jumping
 - **Procedural map generation** with random walls and ceiling sections
-- **Real-time rendering** at 320×200 with bilinear texture filtering
+- **Real-time rendering** at 640×400 with bilinear texture filtering
 
 Prerequisites
 

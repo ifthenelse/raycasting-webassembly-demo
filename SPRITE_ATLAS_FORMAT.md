@@ -312,9 +312,8 @@ Wall cells (represented by █):
 
 ### Transparency Not Working
 
-- Ensure background is pure black RGB(0,0,0)
-- Or modify renderer to check alpha channel
-- Check PNG has alpha channel
+- Check that the image has an alpha channel
+- Without one, the background must be pure black RGB(0,0,0)
 
 ### Lamps Floating or Embedded
 

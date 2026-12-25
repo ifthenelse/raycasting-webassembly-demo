@@ -15,8 +15,8 @@ use wasm_bindgen::prelude::*;
 //   the first frame. On each animation frame call `step(forward, turn, strafe, jump)`
 //   which updates player physics and calls `render_scene()` internally.
 
-const WIDTH: usize = 320;
-const HEIGHT: usize = 200;
+const WIDTH: usize = 640;
+const HEIGHT: usize = 400;
 const FB_SIZE: usize = WIDTH * HEIGHT * 4;
 
 // Runtime-generated map: 1 = wall, 0 = empty
@@ -159,33 +159,153 @@ fn new_map(w: usize, h: usize, seed: u32) {
 
 static mut FRAMEBUFFER: [u8; FB_SIZE] = [0; FB_SIZE];
 
-// Legacy fixed-size fallback (small). We prefer dynamic vectors allocated at runtime.
-const TEXTURE_MAX_SIZE: usize = 256 * 256 * 4; // 256x256 RGBA fallback
+/// One size of a texture. `px` holds RGBA bytes.
+struct Level {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
 
-static mut WALL_TEX_BUF: [u8; TEXTURE_MAX_SIZE] = [0; TEXTURE_MAX_SIZE];
-static mut WALL_TEX_W: usize = 64;
-static mut WALL_TEX_H: usize = 64;
-static mut FLOOR_TEX_BUF: [u8; TEXTURE_MAX_SIZE] = [0; TEXTURE_MAX_SIZE];
-static mut FLOOR_TEX_W: usize = 64;
-static mut FLOOR_TEX_H: usize = 64;
-static mut SKY_TEX_BUF: [u8; TEXTURE_MAX_SIZE] = [0; TEXTURE_MAX_SIZE];
-static mut SKY_TEX_W: usize = 0;
-static mut SKY_TEX_H: usize = 0;
-static mut CEILING_TEX_BUF: [u8; TEXTURE_MAX_SIZE] = [0; TEXTURE_MAX_SIZE];
-static mut CEILING_TEX_W: usize = 64;
-static mut CEILING_TEX_H: usize = 64;
+impl Level {
+    /// Smooth colour at (u, v), both 0..1, as a little-endian RGBA pixel.
+    fn sample(&self, u: f32, v: f32) -> u32 {
+        // 8 fraction bits; the float-to-int cast turns negative numbers and NaN into 0
+        let x = ((u * self.w as f32 - 0.5) * 256.0) as usize;
+        let y = ((v * self.h as f32 - 0.5) * 256.0) as usize;
+        let (x0, y0) = ((x >> 8).min(self.w - 1), (y >> 8).min(self.h - 1));
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (fx, fy) = ((x & 255) as u32, (y & 255) as u32);
+        let texel = |x: usize, y: usize| {
+            let i = (y * self.w + x) * 4;
+            let p = &self.px[i..i + 4];
+            u32::from_le_bytes([p[0], p[1], p[2], p[3]])
+        };
+        mix(
+            mix(texel(x0, y0), texel(x1, y0), fx),
+            mix(texel(x0, y1), texel(x1, y1), fx),
+            fy,
+        )
+    }
 
-// Dynamically allocated texture storages (used when JS requests larger textures)
-static mut WALL_TEX_VEC: Option<Vec<u8>> = None;
-static mut FLOOR_TEX_VEC: Option<Vec<u8>> = None;
-static mut SKY_TEX_VEC: Option<Vec<u8>> = None;
-static mut CEILING_TEX_VEC: Option<Vec<u8>> = None;
+    /// A copy with half the columns, or half the rows.
+    fn halved(&self, across: bool) -> Level {
+        let (w, h) = if across {
+            ((self.w / 2).max(1), self.h)
+        } else {
+            (self.w, (self.h / 2).max(1))
+        };
+        let (dx, dy) = if across {
+            (self.w.min(2) - 1, 0)
+        } else {
+            (0, self.h.min(2) - 1)
+        };
+        let mut px = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let a = (y * (1 + dy) * self.w + x * (1 + dx)) * 4;
+                let b = a + (dy * self.w + dx) * 4;
+                px.extend(
+                    (0..4)
+                        .map(|c| (self.px[a + c] as u16 + self.px[b + c] as u16).div_ceil(2) as u8),
+                );
+            }
+        }
+        Level { w, h, px }
+    }
+}
 
-// Sprite texture storage
-static mut SPRITE_TEX_BUF: [u8; TEXTURE_MAX_SIZE] = [0; TEXTURE_MAX_SIZE];
-static mut SPRITE_TEX_W: usize = 0;
-static mut SPRITE_TEX_H: usize = 0;
-static mut SPRITE_TEX_VEC: Option<Vec<u8>> = None;
+/// Blend two pixels; `t` runs from 0 (only `a`) to 256 (only `b`). Works on two channels at a time.
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    const M: u32 = 0x00ff_00ff;
+    let rb = ((a & M) * (256 - t) + (b & M) * t) >> 8;
+    let ga = ((a >> 8) & M) * (256 - t) + ((b >> 8) & M) * t;
+    (rb & M) | (ga & !M)
+}
+
+/// A texture and its smaller copies, halved separately across and down. Reading the copy with about
+/// one texel per screen pixel on each axis keeps far and slanted surfaces smooth instead of noisy.
+struct Texture {
+    base: Level,
+    // half size and smaller: `small[down * SMALL + across]`
+    small: Vec<Level>,
+}
+
+const SMALL: usize = 8;
+
+impl Texture {
+    const fn new() -> Texture {
+        let px = Vec::new();
+        Texture {
+            base: Level { w: 0, h: 0, px },
+            small: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, w: usize, h: usize) -> *mut u8 {
+        let bytes = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
+            Some(b) => b,
+            None => return std::ptr::null_mut(),
+        };
+        self.small.clear();
+        self.base = Level {
+            w,
+            h,
+            px: vec![0; bytes],
+        };
+        self.base.px.as_mut_ptr()
+    }
+
+    /// Upload pointer. Without an earlier `alloc` there is room for 256x256 pixels.
+    fn ptr(&mut self) -> *mut u8 {
+        if self.base.px.is_empty() {
+            return self.alloc(256, 256);
+        }
+        self.base.px.as_mut_ptr()
+    }
+
+    /// Called when the pixels are in place: set the size and build the smaller copies.
+    fn finish(&mut self, w: usize, h: usize) {
+        self.small.clear();
+        self.base.w = w;
+        self.base.h = h;
+        if !self.is_ready() {
+            return;
+        }
+        let mut row = self.base.halved(true).halved(false);
+        for _ in 0..SMALL {
+            let mut level = row.halved(false);
+            std::mem::swap(&mut level, &mut row);
+            for _ in 0..SMALL {
+                let next = level.halved(true);
+                self.small.push(std::mem::replace(&mut level, next));
+            }
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        let bytes = self.base.w.saturating_mul(self.base.h).saturating_mul(4);
+        bytes > 0 && self.base.px.len() >= bytes
+    }
+
+    /// The copy to read when one screen pixel covers `du` by `dv` of the texture (0..1).
+    fn level(&self, du: f32, dv: f32) -> &Level {
+        // nearest power of two: 0 up to 1.41 texels per pixel, 1 up to 2.83, ...
+        let steps = |texels: f32| ((texels.max(1.0).log2() + 0.5) as usize).min(SMALL);
+        let across = steps(du * self.base.w as f32);
+        let down = steps(dv * self.base.h as f32);
+        if across + down == 0 || self.small.is_empty() {
+            return &self.base;
+        }
+        let pick = |n: usize| n.max(1) - 1;
+        &self.small[pick(down) * SMALL + pick(across)]
+    }
+}
+
+static mut WALL_TEX: Texture = Texture::new();
+static mut FLOOR_TEX: Texture = Texture::new();
+static mut SKY_TEX: Texture = Texture::new();
+static mut CEILING_TEX: Texture = Texture::new();
+static mut SPRITE_TEX: Texture = Texture::new();
 
 // Sprite system: entities with position, orientation, and type
 #[derive(Clone, Copy)]
@@ -197,24 +317,19 @@ struct Sprite {
     orientation_x: f32, // orientation vector X (perpendicular to wall for wall sprites)
     orientation_y: f32, // orientation vector Y
     num_frames: u32, // number of rotation frames in atlas (typically 8)
-    frame_width: f32, // width of each frame in texture coordinates (e.g., 1.0/8.0 for 8 frames)
     height: f32, // sprite height in world units
 }
 
 static mut SPRITES: Option<Vec<Sprite>> = None;
 
-// Wall-mounted sprites have three views, drawn with the wall on the left: side, three-quarter,
-// front. The renderer mirrors them when the wall is on the right.
+// Wall-mounted sprites are built from three atlas frames, so they stay attached from every angle:
+// a plate flat on the wall, an arm sticking out of it, and a lantern that turns to the player.
 const WALL_SPRITE_FRAMES: u32 = 3;
+// Where the lantern hangs along the arm, as a fraction of the frame width
+const LANTERN_AXIS: f32 = 0.46;
 
-/// Frame and mirroring of a wall sprite seen at `angle` (0..2π) from the direction it faces.
-fn wall_sprite_view(angle: f32) -> (u32, bool) {
-    use std::f32::consts::{FRAC_PI_4, PI};
-    let mirrored = angle < PI;
-    let from_front = if mirrored { angle } else { 2.0 * PI - angle };
-    let steps = (from_front / FRAC_PI_4).round() as u32; // 0 = front, 1 = 45°, 2 or more = side
-    (2 - steps.min(2), mirrored)
-}
+// Half the view width at distance 1; sets the field of view
+const PLANE_LEN: f32 = 0.66;
 
 // Player state
 static mut POS_X: f32 = 2.5;
@@ -222,7 +337,7 @@ static mut POS_Y: f32 = 2.5;
 static mut DIR_X: f32 = -1.0;
 static mut DIR_Y: f32 = 0.0;
 static mut PLANE_X: f32 = 0.0;
-static mut PLANE_Y: f32 = 0.66;
+static mut PLANE_Y: f32 = PLANE_LEN;
 static mut JUMP_OFFSET: f32 = 0.0;
 static mut JUMP_VY: f32 = 0.0;
 // camera height factor (0.0 top, 1.0 bottom). default 0.6
@@ -256,532 +371,359 @@ fn has_ceiling(x: i32, y: i32) -> bool {
     }
 }
 
-fn put_pixel(x: i32, y: i32, r: u8, g: u8, b: u8) {
-    if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 {
-        return;
-    }
-    let idx = ((y as usize) * WIDTH + (x as usize)) * 4;
+/// Draw a premultiplied pixel over the framebuffer. `shade` darkens it and `cover` (0..1) fades it.
+fn blend_pixel(x: usize, y: usize, colour: u32, shade: f32, cover: f32) {
+    let i = (y * WIDTH + x) * 4;
     unsafe {
-        FRAMEBUFFER[idx] = r;
-        FRAMEBUFFER[idx + 1] = g;
-        FRAMEBUFFER[idx + 2] = b;
-        FRAMEBUFFER[idx + 3] = 255;
+        let dst = &mut FRAMEBUFFER[i..i + 4];
+        let under = u32::from_le_bytes([dst[0], dst[1], dst[2], dst[3]]);
+        let alpha = (colour >> 24) as f32 / 255.0;
+        // keep alpha out of the shading: dark is not the same as transparent
+        let lit = mix(0, colour, (shade * 256.0) as u32) & 0x00ff_ffff;
+        let over = mix(under, 0, (alpha * 256.0) as u32).wrapping_add(lit) | 0xff00_0000;
+        dst.copy_from_slice(&mix(under, over, (cover * 256.0) as u32).to_le_bytes());
     }
 }
 
-fn sample_bilinear(tex: &[u8], tex_w: usize, tex_h: usize, u: f32, v: f32) -> (u8, u8, u8) {
-    if tex.is_empty() || tex_w == 0 || tex_h == 0 {
-        return (100, 100, 100);
-    }
-    // clamp, not fract: 1.0 is the last texel, and wrapping it would show the opposite edge
-    let u = u.clamp(0.0, 1.0);
-    let v = v.clamp(0.0, 1.0);
-    let fx = u * (tex_w as f32 - 1.0).max(0.0);
-    let fy = v * (tex_h as f32 - 1.0).max(0.0);
-    let x0 = (fx.floor() as usize).min(tex_w.saturating_sub(1));
-    let y0 = (fy.floor() as usize).min(tex_h.saturating_sub(1));
-    let dx = (fx - fx.floor()).clamp(0.0, 1.0);
-    let dy = (fy - fy.floor()).clamp(0.0, 1.0);
-    let x1 = (x0 + 1).min(tex_w.saturating_sub(1));
-    let y1 = (y0 + 1).min(tex_h.saturating_sub(1));
-
-    let i00 = (y0 * tex_w + x0) * 4;
-    let i10 = (y0 * tex_w + x1) * 4;
-    let i01 = (y1 * tex_w + x0) * 4;
-    let i11 = (y1 * tex_w + x1) * 4;
-
-    // Safely access texture data with bounds checking
-    if i11 + 2 >= tex.len() {
-        return (100, 100, 100);
-    }
-
-    let s00r = tex[i00] as f32;
-    let s00g = tex[i00 + 1] as f32;
-    let s00b = tex[i00 + 2] as f32;
-    let s10r = tex[i10] as f32;
-    let s10g = tex[i10 + 1] as f32;
-    let s10b = tex[i10 + 2] as f32;
-    let s01r = tex[i01] as f32;
-    let s01g = tex[i01 + 1] as f32;
-    let s01b = tex[i01 + 2] as f32;
-    let s11r = tex[i11] as f32;
-    let s11g = tex[i11 + 1] as f32;
-    let s11b = tex[i11 + 2] as f32;
-
-    let r = s00r * (1.0 - dx) * (1.0 - dy)
-        + s10r * dx * (1.0 - dy)
-        + s01r * (1.0 - dx) * dy
-        + s11r * dx * dy;
-    let g = s00g * (1.0 - dx) * (1.0 - dy)
-        + s10g * dx * (1.0 - dy)
-        + s01g * (1.0 - dx) * dy
-        + s11g * dx * dy;
-    let b = s00b * (1.0 - dx) * (1.0 - dy)
-        + s10b * dx * (1.0 - dy)
-        + s01b * (1.0 - dx) * dy
-        + s11b * dx * dy;
-
-    (
-        (r.min(255.0) as u8),
-        (g.min(255.0) as u8),
-        (b.min(255.0) as u8),
-    )
+/// Draw an opaque pixel, darkened by `shade`.
+fn put_pixel(x: usize, y: usize, colour: u32, shade: f32) {
+    let i = (y * WIDTH + x) * 4;
+    let lit = mix(0, colour, (shade * 256.0) as u32) | 0xff00_0000;
+    unsafe { FRAMEBUFFER[i..i + 4].copy_from_slice(&lit.to_le_bytes()) };
 }
 
-fn apply_shade(r: u8, g: u8, b: u8, shade: f32) -> (u8, u8, u8) {
-    let s = shade.clamp(0.0, 1.0);
-    (
-        (((r as f32) * s) as u8),
-        (((g as f32) * s) as u8),
-        (((b as f32) * s) as u8),
-    )
+/// The wall slice seen in one screen column.
+struct Column {
+    dist: f32,
+    // fraction along the wall cell, and how much of it one screen column covers
+    u: f32,
+    du: f32,
+    shade: f32,
+    // screen rows of the wall edges, not rounded and not clipped
+    top: f32,
+    bottom: f32,
+}
+
+fn cast_column(x: usize, center: f32) -> Column {
+    let (pos_x, pos_y, dir_x, dir_y, plane_x, plane_y) =
+        unsafe { (POS_X, POS_Y, DIR_X, DIR_Y, PLANE_X, PLANE_Y) };
+    let camera_x = 2.0 * x as f32 / WIDTH as f32 - 1.0;
+    let ray_dir_x = dir_x + plane_x * camera_x;
+    let ray_dir_y = dir_y + plane_y * camera_x;
+
+    let mut map_x = pos_x as i32;
+    let mut map_y = pos_y as i32;
+
+    let delta_dist_x = if ray_dir_x == 0.0 {
+        f32::INFINITY
+    } else {
+        (1.0 / ray_dir_x).abs()
+    };
+    let delta_dist_y = if ray_dir_y == 0.0 {
+        f32::INFINITY
+    } else {
+        (1.0 / ray_dir_y).abs()
+    };
+
+    let (step_x, mut side_dist_x) = if ray_dir_x < 0.0 {
+        (-1, (pos_x - map_x as f32) * delta_dist_x)
+    } else {
+        (1, (map_x as f32 + 1.0 - pos_x) * delta_dist_x)
+    };
+    let (step_y, mut side_dist_y) = if ray_dir_y < 0.0 {
+        (-1, (pos_y - map_y as f32) * delta_dist_y)
+    } else {
+        (1, (map_y as f32 + 1.0 - pos_y) * delta_dist_y)
+    };
+
+    let mut side;
+    loop {
+        if side_dist_x < side_dist_y {
+            side_dist_x += delta_dist_x;
+            map_x += step_x;
+            side = 0;
+        } else {
+            side_dist_y += delta_dist_y;
+            map_y += step_y;
+            side = 1;
+        }
+        if map_at(map_x, map_y) > 0 {
+            break;
+        }
+    }
+
+    // `through` is the axis the ray crosses the wall on, `along` the one that runs along the wall
+    let (dist, along, ray_along, ray_through, plane_along, plane_through) = if side == 0 {
+        let dist = (map_x as f32 - pos_x + (1 - step_x) as f32 / 2.0) / ray_dir_x;
+        (dist, pos_y, ray_dir_y, ray_dir_x, plane_y, plane_x)
+    } else {
+        let dist = (map_y as f32 - pos_y + (1 - step_y) as f32 / 2.0) / ray_dir_y;
+        (dist, pos_x, ray_dir_x, ray_dir_y, plane_x, plane_y)
+    };
+    let hit = along + dist * ray_along;
+    let du = dist * (plane_along - ray_along * plane_through / ray_through) * 2.0 / WIDTH as f32;
+
+    let shade = (1.0 / (1.0 + dist * 0.3)).min(1.0);
+    let half_height = HEIGHT as f32 / dist / 2.0;
+    Column {
+        dist,
+        u: hit - hit.floor(),
+        du: du.abs(),
+        shade: if side == 1 { shade * 0.7 } else { shade },
+        top: center - half_height,
+        bottom: center + half_height,
+    }
 }
 
 fn render_scene() {
-    // pixels per meter: scale physical jump height to screen offset
-    let jump_px_scale: f32 = 50.0;
     // Camera center determined by CAMERA_HEIGHT_FACTOR (0.0..1.0)
     let base_center: f32 = (HEIGHT as f32) * unsafe { CAMERA_HEIGHT_FACTOR };
-    let center: f32 = base_center + unsafe { JUMP_OFFSET * jump_px_scale };
+    // scale physical jump height to screen offset
+    let center: f32 = base_center + unsafe { JUMP_OFFSET } * HEIGHT as f32 * 0.25;
 
-    // store per-column wall bottom (draw_end) so floor rendering can be clipped to walls
-    // store per-column wall top (draw_start) so ceiling rendering can be clipped to walls
-    let mut draw_ends: Vec<i32> = vec![HEIGHT as i32; WIDTH];
-    let mut draw_starts: Vec<i32> = vec![0; WIDTH];
-    // per-column wall distance, so walls hide the sprites behind them
-    let mut wall_dists: Vec<f32> = vec![f32::INFINITY; WIDTH];
+    let columns: Vec<Column> = (0..WIDTH).map(|x| cast_column(x, center)).collect();
 
-    let (pos_x, pos_y, dir_x, dir_y, plane_x, plane_y) =
-        unsafe { (POS_X, POS_Y, DIR_X, DIR_Y, PLANE_X, PLANE_Y) };
-
-    // Fill sky + floor base. For sky pixels we sample the sky texture (if provided)
-    // using the ray direction to compute a horizontal wrap (longitude) and the
-    // vertical position as latitude.
-    for y in 0..HEIGHT as i32 {
-        let sky = (y as f32) < center;
-        for x in 0..WIDTH as i32 {
-            if sky {
-                // compute ray for this column
-                let camera_x = 2.0 * x as f32 / WIDTH as f32 - 1.0;
-                let ray_dir_x = dir_x + plane_x * camera_x;
-                let ray_dir_y = dir_y + plane_y * camera_x;
-
-                // convert direction to [0,1] horizontal coordinate
-                let angle = ray_dir_y.atan2(ray_dir_x);
-                let mut u = angle / (2.0 * std::f32::consts::PI) + 0.5;
-                if !u.is_finite() {
-                    u = 0.0;
-                }
-                // vertical mapping: map screen Y to texture V (0..1)
-                // Use base_center (without jump offset) to maintain consistent sky proportions
-                // when jumping. This keeps the sky texture from stretching during jump.
-                let mut v = (y as f32 / base_center).clamp(0.0, 1.0);
-                if !v.is_finite() {
-                    v = 0.0;
-                }
-
-                unsafe {
-                    let sky_slice: &[u8] = if let Some(ref v) = SKY_TEX_VEC {
-                        &v[..]
-                    } else {
-                        &SKY_TEX_BUF[..]
-                    };
-                    if SKY_TEX_W > 0 && SKY_TEX_H > 0 && !sky_slice.is_empty() {
-                        let (r, g, b) = sample_bilinear(sky_slice, SKY_TEX_W, SKY_TEX_H, u, v);
-                        put_pixel(x, y, r, g, b);
-                    } else {
-                        put_pixel(x, y, 80, 120, 200);
-                    }
-                }
-            } else {
-                put_pixel(x, y, 60, 60, 60);
-            }
-        }
-    }
-
-    // Render walls
-    for x in 0..WIDTH as i32 {
-        let camera_x = 2.0 * x as f32 / WIDTH as f32 - 1.0;
-        let ray_dir_x = dir_x + plane_x * camera_x;
-        let ray_dir_y = dir_y + plane_y * camera_x;
-
-        let mut map_x = pos_x as i32;
-        let mut map_y = pos_y as i32;
-
-        let delta_dist_x = if ray_dir_x == 0.0 {
-            f32::INFINITY
-        } else {
-            (1.0 / ray_dir_x).abs()
-        };
-        let delta_dist_y = if ray_dir_y == 0.0 {
-            f32::INFINITY
-        } else {
-            (1.0 / ray_dir_y).abs()
-        };
-
-        let (step_x, mut side_dist_x) = if ray_dir_x < 0.0 {
-            (-1, (pos_x - map_x as f32) * delta_dist_x)
-        } else {
-            (1, (map_x as f32 + 1.0 - pos_x) * delta_dist_x)
-        };
-
-        let (step_y, mut side_dist_y) = if ray_dir_y < 0.0 {
-            (-1, (pos_y - map_y as f32) * delta_dist_y)
-        } else {
-            (1, (map_y as f32 + 1.0 - pos_y) * delta_dist_y)
-        };
-
-        let mut hit = false;
-        let mut side = 0;
-
-        while !hit {
-            if side_dist_x < side_dist_y {
-                side_dist_x += delta_dist_x;
-                map_x += step_x;
-                side = 0;
-            } else {
-                side_dist_y += delta_dist_y;
-                map_y += step_y;
-                side = 1;
-            }
-            if map_at(map_x, map_y) > 0 {
-                hit = true;
-            }
-        }
-
-        let perp_wall_dist = if side == 0 {
-            (map_x as f32 - pos_x + (1 - step_x) as f32 / 2.0) / ray_dir_x
-        } else {
-            (map_y as f32 - pos_y + (1 - step_y) as f32 / 2.0) / ray_dir_y
-        };
-
-        let line_height = (HEIGHT as f32 / perp_wall_dist) as i32;
-
-        let mut draw_start = -line_height / 2 + center as i32;
-        if draw_start < 0 {
-            draw_start = 0;
-        }
-        let mut draw_end = line_height / 2 + center as i32;
-        if draw_end >= HEIGHT as i32 {
-            draw_end = HEIGHT as i32 - 1;
-        }
-
-        // Compute wall X (horizontal texture coordinate)
-        // This is the exact coordinate where the ray hits the wall
-        let wall_x = if side == 0 {
-            // Hit vertical wall - use Y coordinate of intersection
-            pos_y + perp_wall_dist * ray_dir_y
-        } else {
-            // Hit horizontal wall - use X coordinate of intersection
-            pos_x + perp_wall_dist * ray_dir_x
-        };
-        let wall_x = wall_x - wall_x.floor();
-
-        // Use wall_x directly without flipping - the fractional position
-        // already gives us the correct texture coordinate
-        let tex_u = wall_x;
-
-        let shade = (255.0 / (1.0 + perp_wall_dist * 0.3)).min(255.0);
-        let shade = if side == 1 { shade * 0.7 } else { shade };
-        let shade = shade / 255.0;
-
-        unsafe {
-            for y in draw_start..=draw_end {
-                // Calculate the exact position in the wall texture
-                // Map from screen space to texture space accounting for clipping
-                let d = y - center as i32; // distance from horizon to current pixel
-                let tex_y_pos = (d - (-line_height / 2)) as f32 / line_height as f32;
-                let tex_v = tex_y_pos.clamp(0.0, 1.0);
-
-                let wall_slice: &[u8] = if let Some(ref v) = WALL_TEX_VEC {
-                    &v[..]
-                } else {
-                    &WALL_TEX_BUF[..]
-                };
-                let (r, g, b) = sample_bilinear(wall_slice, WALL_TEX_W, WALL_TEX_H, tex_u, tex_v);
-                let (r, g, b) = apply_shade(r, g, b, shade);
-                put_pixel(x, y, r, g, b);
-            }
-        }
-        // record wall top and bottom for this column to prevent floor/ceiling overdrawing
-        if x >= 0 && (x as usize) < WIDTH {
-            draw_ends[x as usize] = draw_end;
-            draw_starts[x as usize] = draw_start;
-            wall_dists[x as usize] = perp_wall_dist;
-        }
-    }
-
-    // Render floor with perspective-correct casting
-    let ray_dir_x0 = dir_x - plane_x;
-    let ray_dir_y0 = dir_y - plane_y;
-    let ray_dir_x1 = dir_x + plane_x;
-    let ray_dir_y1 = dir_y + plane_y;
-
-    let start_y = (center as i32 + 1).max(0);
-    for y in start_y..HEIGHT as i32 {
-        let p = (y as f32) - center;
-        if p == 0.0 {
-            continue;
-        }
-        let row_distance = (0.5 * HEIGHT as f32) / p;
-
-        let floor_step_x = row_distance * (ray_dir_x1 - ray_dir_x0) / WIDTH as f32;
-        let floor_step_y = row_distance * (ray_dir_y1 - ray_dir_y0) / WIDTH as f32;
-
-        let mut floor_x = pos_x + row_distance * ray_dir_x0;
-        let mut floor_y = pos_y + row_distance * ray_dir_y0;
-
-        let shade = (255.0 / (1.0 + row_distance * 0.15)).min(255.0) / 255.0;
-
-        unsafe {
-            for x in 0..WIDTH as i32 {
-                let fx = floor_x - floor_x.floor();
-                let fy = floor_y - floor_y.floor();
-                // skip floor pixels that are behind a wall drawn for this column
-                if y <= draw_ends[x as usize] {
-                    floor_x += floor_step_x;
-                    floor_y += floor_step_y;
-                    continue;
-                }
-                let floor_slice: &[u8] = if let Some(ref v) = FLOOR_TEX_VEC {
-                    &v[..]
-                } else {
-                    &FLOOR_TEX_BUF[..]
-                };
-                let (r, g, b) = sample_bilinear(floor_slice, FLOOR_TEX_W, FLOOR_TEX_H, fx, fy);
-                let (r, g, b) = apply_shade(r, g, b, shade);
-                put_pixel(x, y, r, g, b);
-                floor_x += floor_step_x;
-                floor_y += floor_step_y;
-            }
-        }
-    }
-
-    // Render ceiling with perspective-correct casting
-    // Mirrors floor rendering but for rows above the camera horizon
-    let end_y = (center as i32).max(0);
-    for y in (0..end_y).rev() {
-        let p = center - (y as f32);
-        if p <= 0.0 {
-            continue;
-        }
-        let row_distance = (0.5 * HEIGHT as f32) / p;
-
-        let ceiling_step_x = row_distance * (ray_dir_x1 - ray_dir_x0) / WIDTH as f32;
-        let ceiling_step_y = row_distance * (ray_dir_y1 - ray_dir_y0) / WIDTH as f32;
-
-        let mut ceiling_x = pos_x + row_distance * ray_dir_x0;
-        let mut ceiling_y = pos_y + row_distance * ray_dir_y0;
-
-        let shade = (255.0 / (1.0 + row_distance * 0.15)).min(255.0) / 255.0;
-
-        unsafe {
-            for x in 0..WIDTH as i32 {
-                let cx = ceiling_x - ceiling_x.floor();
-                let cy = ceiling_y - ceiling_y.floor();
-                // Check if current position has a ceiling above it
-                let ceil_x = ceiling_x as i32;
-                let ceil_y = ceiling_y as i32;
-                // Only draw ceiling if:
-                // 1. The current map cell has a ceiling
-                // 2. The current row is not blocked by a wall (above the wall's top)
-                if has_ceiling(ceil_x, ceil_y) && y < draw_starts[x as usize] {
-                    let ceiling_slice: &[u8] = if let Some(ref v) = CEILING_TEX_VEC {
-                        &v[..]
-                    } else {
-                        &CEILING_TEX_BUF[..]
-                    };
-                    if CEILING_TEX_W > 0 && CEILING_TEX_H > 0 && !ceiling_slice.is_empty() {
-                        let (r, g, b) =
-                            sample_bilinear(ceiling_slice, CEILING_TEX_W, CEILING_TEX_H, cx, cy);
-                        let (r, g, b) = apply_shade(r, g, b, shade);
-                        put_pixel(x, y, r, g, b);
-                    }
-                }
-                ceiling_x += ceiling_step_x;
-                ceiling_y += ceiling_step_y;
-            }
-        }
-    }
-
-    // Render sprites
-    render_sprites(
-        center,
-        &wall_dists,
-        pos_x,
-        pos_y,
-        dir_x,
-        dir_y,
-        plane_x,
-        plane_y,
-    );
+    render_sky(&columns, center, base_center);
+    render_flat(&columns, center, true);
+    render_flat(&columns, center, false);
+    render_walls(&columns);
+    render_sprites(&columns, center);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_sprites(
-    center: f32,
-    wall_dists: &[f32],
-    pos_x: f32,
-    pos_y: f32,
-    dir_x: f32,
-    dir_y: f32,
-    plane_x: f32,
-    plane_y: f32,
-) {
-    unsafe {
-        let sprites = match SPRITES {
-            Some(ref s) => s,
-            None => return,
-        };
+/// Fill the background above the walls with sky, and everything else with a base colour.
+fn render_sky(columns: &[Column], center: f32, base_center: f32) {
+    let (dir_x, dir_y, plane_x, plane_y) = unsafe { (DIR_X, DIR_Y, PLANE_X, PLANE_Y) };
+    let sky = unsafe { &SKY_TEX };
+    // The ray direction gives the horizontal position in the sky (longitude)
+    let us: Vec<f32> = (0..WIDTH)
+        .map(|x| {
+            let camera_x = 2.0 * x as f32 / WIDTH as f32 - 1.0;
+            let angle = (dir_y + plane_y * camera_x).atan2(dir_x + plane_x * camera_x);
+            angle / (2.0 * std::f32::consts::PI) + 0.5
+        })
+        .collect();
+    let du = 2.0 * PLANE_LEN / WIDTH as f32 / (2.0 * std::f32::consts::PI);
+    // Use base_center (without jump offset) so the sky does not stretch during a jump
+    let level = sky.is_ready().then(|| sky.level(du, 1.0 / base_center));
 
-        if sprites.is_empty() {
-            return;
-        }
-
-        // Calculate sprite distances and create sorted indices
-        let mut sprite_order: Vec<(usize, f32)> = sprites
-            .iter()
-            .enumerate()
-            .map(|(i, sprite)| {
-                let dx = sprite.x - pos_x;
-                let dy = sprite.y - pos_y;
-                let dist = dx * dx + dy * dy;
-                (i, dist)
-            })
-            .collect();
-
-        // Sort by distance (far to near) for painter's algorithm
-        sprite_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Get sprite texture
-        let sprite_slice: &[u8] = if let Some(ref v) = SPRITE_TEX_VEC {
-            &v[..]
-        } else {
-            &SPRITE_TEX_BUF[..]
-        };
-
-        if SPRITE_TEX_W == 0 || SPRITE_TEX_H == 0 || sprite_slice.is_empty() {
-            return;
-        }
-
-        // Render each sprite
-        for (sprite_idx, _) in sprite_order {
-            let sprite = &sprites[sprite_idx];
-
-            // Translate sprite position to relative coordinates
-            let sprite_x = sprite.x - pos_x;
-            let sprite_y = sprite.y - pos_y;
-
-            // Transform to camera space
-            // inv_det is the inverse of the camera matrix determinant
-            let inv_det = 1.0 / (plane_x * dir_y - dir_x * plane_y);
-
-            let transform_x = inv_det * (dir_y * sprite_x - dir_x * sprite_y);
-            let transform_y = inv_det * (-plane_y * sprite_x + plane_x * sprite_y);
-
-            // Skip sprites behind the camera, or so close that they would be scaled without limit
-            if transform_y <= 0.1 {
+    for y in 0..HEIGHT {
+        let above = (y as f32) < center;
+        let v = (y as f32 / base_center).clamp(0.0, 1.0);
+        for x in 0..WIDTH {
+            // hidden behind the wall; its soft edge rows still need a background
+            if y as f32 >= columns[x].top + 1.0 && (y as f32) < columns[x].bottom - 1.0 {
                 continue;
             }
-
-            // Calculate which frame to show based on viewing angle
-            // Get the angle from sprite to player
-            let to_player_x = -sprite_x;
-            let to_player_y = -sprite_y;
-            let to_player_len = (to_player_x * to_player_x + to_player_y * to_player_y).sqrt();
-
-            if to_player_len < 0.001 {
-                continue; // Too close to determine angle
-            }
-
-            let to_player_norm_x = to_player_x / to_player_len;
-            let to_player_norm_y = to_player_y / to_player_len;
-
-            // Calculate angle between sprite orientation and view direction
-            // Using atan2 to get angle from sprite's perspective
-            let sprite_angle = sprite.orientation_y.atan2(sprite.orientation_x);
-            let view_angle = to_player_norm_y.atan2(to_player_norm_x);
-
-            // Get relative angle (how much the view is rotated from sprite's front)
-            let mut relative_angle = view_angle - sprite_angle;
-
-            // Normalize to [0, 2π)
-            while relative_angle < 0.0 {
-                relative_angle += 2.0 * std::f32::consts::PI;
-            }
-            while relative_angle >= 2.0 * std::f32::consts::PI {
-                relative_angle -= 2.0 * std::f32::consts::PI;
-            }
-
-            // Map angle to frame index
-            let (frame_index, mirrored) = if sprite.num_frames == WALL_SPRITE_FRAMES {
-                wall_sprite_view(relative_angle)
-            } else {
-                // Frame 0 = front (sprite facing you)
-                // Frames progress clockwise around the sprite
-                let angle_per_frame = 2.0 * std::f32::consts::PI / sprite.num_frames as f32;
-                let frame = (relative_angle + angle_per_frame * 0.5) / angle_per_frame;
-                (frame as u32 % sprite.num_frames, false)
+            let colour = match (above, level) {
+                (true, Some(level)) => level.sample(us[x], v),
+                (true, None) => 0xffc8_7850, // blue
+                (false, _) => 0xff3c_3c3c,   // grey
             };
+            put_pixel(x, y, colour, 1.0);
+        }
+    }
+}
 
-            // Calculate sprite screen position
-            let sprite_screen_x = ((WIDTH as f32) / 2.0) * (1.0 + transform_x / transform_y);
+/// Render the floor, or the ceiling cells above the horizon, with perspective-correct casting.
+fn render_flat(columns: &[Column], center: f32, floor: bool) {
+    let (pos_x, pos_y, dir_x, dir_y, plane_x, plane_y) =
+        unsafe { (POS_X, POS_Y, DIR_X, DIR_Y, PLANE_X, PLANE_Y) };
+    let texture = unsafe {
+        if floor {
+            &FLOOR_TEX
+        } else {
+            &CEILING_TEX
+        }
+    };
+    if !texture.is_ready() {
+        return;
+    }
+    for y in 0..HEIGHT {
+        // rows below (floor) or above (ceiling) the horizon, measured at the middle of the pixel
+        let p = (y as f32 + 0.5 - center) * if floor { 1.0 } else { -1.0 };
+        if p < 0.5 {
+            continue;
+        }
+        let row_distance = (0.5 * HEIGHT as f32) / p;
+        let step = row_distance * 2.0 / WIDTH as f32;
+        let (step_x, step_y) = (step * plane_x, step * plane_y);
+        // one row further covers this much ground along the view direction
+        let depth = row_distance / p;
+        let level = texture.level(
+            step_x.abs().max(depth * dir_x.abs()),
+            step_y.abs().max(depth * dir_y.abs()),
+        );
+        let shade = (1.0 / (1.0 + row_distance * 0.15)).min(1.0);
 
-            // Calculate sprite height on screen
-            let sprite_height = ((HEIGHT as f32) / transform_y).abs() * sprite.height;
-
-            // Calculate draw boundaries
-            let draw_start_y = (-sprite_height / 2.0 + center) as i32;
-            let draw_end_y = (sprite_height / 2.0 + center) as i32;
-
-            // Calculate sprite width from the shape of one atlas frame
-            let frame_aspect = SPRITE_TEX_W as f32 * sprite.frame_width / SPRITE_TEX_H as f32;
-            let sprite_width = sprite_height * frame_aspect;
-            let draw_start_x = (-sprite_width / 2.0 + sprite_screen_x) as i32;
-            let draw_end_x = (sprite_width / 2.0 + sprite_screen_x) as i32;
-
-            // Calculate texture coordinates for this frame
-            let frame_u_start = frame_index as f32 * sprite.frame_width;
-
-            // Shade based on distance
-            let shade = (255.0 / (1.0 + transform_y * 0.3)).min(255.0) / 255.0;
-
-            // Draw the sprite column by column
-            for stripe in draw_start_x..draw_end_x {
-                // Skip if outside screen bounds
-                if stripe < 0 || stripe >= WIDTH as i32 {
-                    continue;
-                }
-
-                // Only draw the columns where the sprite is in front of the wall
-                if transform_y < wall_dists[stripe as usize] {
-                    // Calculate texture X coordinate within the frame
-                    let tex_x = ((stripe - draw_start_x) as f32 / sprite_width).clamp(0.0, 1.0);
-                    let tex_x = if mirrored { 1.0 - tex_x } else { tex_x };
-                    let u = frame_u_start + tex_x * sprite.frame_width;
-
-                    // Draw sprite column
-                    for y in draw_start_y.max(0)..=draw_end_y.min(HEIGHT as i32 - 1) {
-                        // Calculate texture Y coordinate
-                        let tex_y = ((y - draw_start_y) as f32 / sprite_height).clamp(0.0, 1.0);
-
-                        // Sample sprite texture
-                        // V coordinate depends on sprite_type (which row in atlas)
-                        let v = tex_y; // For single-row atlases
-
-                        let (r, g, b) =
-                            sample_bilinear(sprite_slice, SPRITE_TEX_W, SPRITE_TEX_H, u, v);
-
-                        // Check for transparency (assuming black = transparent, or you can check alpha)
-                        // For RGBA textures, you might want to check the alpha channel
-                        // For now, we'll use a simple luminance threshold
-                        if r > 10 || g > 10 || b > 10 {
-                            let (r, g, b) = apply_shade(r, g, b, shade);
-                            put_pixel(stripe, y, r, g, b);
-                        }
-                    }
-                }
+        let mut world_x = pos_x + row_distance * (dir_x - plane_x);
+        let mut world_y = pos_y + row_distance * (dir_y - plane_y);
+        for (x, column) in columns.iter().enumerate() {
+            let (wx, wy) = (world_x, world_y);
+            world_x += step_x;
+            world_y += step_y;
+            let visible = if floor {
+                y as f32 + 1.0 > column.bottom
+            } else {
+                (y as f32) < column.top && has_ceiling(wx.floor() as i32, wy.floor() as i32)
+            };
+            if visible {
+                put_pixel(x, y, level.sample(wx - wx.floor(), wy - wy.floor()), shade);
             }
+        }
+    }
+}
+
+fn render_walls(columns: &[Column]) {
+    let texture = unsafe { &WALL_TEX };
+    for (x, column) in columns.iter().enumerate() {
+        let height = column.bottom - column.top;
+        let level = texture
+            .is_ready()
+            .then(|| texture.level(column.du, 1.0 / height));
+        let first = column.top.max(0.0) as usize;
+        let last = (column.bottom.ceil().max(0.0) as usize).min(HEIGHT);
+        for y in first..last {
+            let row = y as f32;
+            let v = ((row + 0.5 - column.top) / height).clamp(0.0, 1.0);
+            let colour = level.map_or(0xff64_6464, |l| l.sample(column.u, v));
+            // the part of this pixel inside the wall, which softens the top and bottom edges
+            let cover = (row + 1.0).min(column.bottom) - row.max(column.top);
+            if cover >= 1.0 {
+                put_pixel(x, y, colour, column.shade);
+            } else {
+                blend_pixel(x, y, colour | 0xff00_0000, column.shade, cover.max(0.0));
+            }
+        }
+    }
+}
+
+/// Position in front of the camera: (right, forward), with right in units of the camera plane.
+fn to_camera(x: f32, y: f32) -> (f32, f32) {
+    unsafe {
+        let (x, y) = (x - POS_X, y - POS_Y);
+        let inv_det = 1.0 / (PLANE_X * DIR_Y - DIR_X * PLANE_Y);
+        (
+            inv_det * (DIR_Y * x - DIR_X * y),
+            inv_det * (-PLANE_Y * x + PLANE_X * y),
+        )
+    }
+}
+
+/// Draw one atlas frame on an upright panel that stands from `a` (left edge of the frame) to `b`,
+/// both in camera space. Walls in front of the panel hide it.
+fn draw_panel(
+    columns: &[Column],
+    center: f32,
+    a: (f32, f32),
+    b: (f32, f32),
+    height: f32,
+    frame: (u32, u32),
+) {
+    let texture = unsafe { &SPRITE_TEX };
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let frame_width = 1.0 / frame.1 as f32;
+    let left = frame.0 as f32 * frame_width;
+    // where the view ray of a column crosses the panel, 0 at `a` and 1 at `b`
+    let cross = |camera_x: f32| (camera_x * a.1 - a.0) / (dx - camera_x * dy);
+    let camera_step = 2.0 / WIDTH as f32;
+
+    for (x, column) in columns.iter().enumerate() {
+        let camera_x = x as f32 * camera_step - 1.0;
+        let s = cross(camera_x);
+        if !(0.0..=1.0).contains(&s) {
+            continue;
+        }
+        let dist = a.1 + s * dy;
+        // Skip panels behind the camera, or so close that they would be scaled without limit
+        if dist <= 0.1 || dist >= column.dist {
+            continue;
+        }
+        let screen_height = HEIGHT as f32 / dist * height;
+        let top = center - screen_height / 2.0;
+        let du = (cross(camera_x + camera_step) - s).abs().min(1.0) * frame_width;
+        let level = texture.level(du, 1.0 / screen_height);
+        // stay half a texel inside the frame, so the next one does not show at the edge
+        let margin = (0.5 / level.w as f32).min(frame_width / 2.0);
+        let u = (left + s * frame_width).clamp(left + margin, left + frame_width - margin);
+        let shade = (1.0 / (1.0 + dist * 0.3)).min(1.0);
+
+        let first = top.max(0.0) as usize;
+        let last = ((top + screen_height).ceil().max(0.0) as usize).min(HEIGHT);
+        for y in first..last {
+            let colour = level.sample(u, (y as f32 + 0.5 - top) / screen_height);
+            if colour >> 24 > 0 {
+                blend_pixel(x, y, colour, shade, 1.0);
+            }
+        }
+    }
+}
+
+fn render_sprites(columns: &[Column], center: f32) {
+    let (sprites, texture) = unsafe {
+        match SPRITES {
+            Some(ref sprites) if SPRITE_TEX.is_ready() => (sprites, &SPRITE_TEX),
+            _ => return,
+        }
+    };
+
+    // Sort by distance (far to near) for painter's algorithm
+    let mut order: Vec<(f32, &Sprite)> =
+        sprites.iter().map(|s| (to_camera(s.x, s.y).1, s)).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, sprite) in order {
+        let frame_aspect = texture.base.w as f32 / sprite.num_frames as f32 / texture.base.h as f32;
+        // One world unit is wider than it is high on screen; undo that to keep the frame's shape
+        let unit_aspect = 2.0 * PLANE_LEN * HEIGHT as f32 / WIDTH as f32;
+        let width = sprite.height * frame_aspect * unit_aspect;
+        let panel = |a, b, frame| {
+            draw_panel(
+                columns,
+                center,
+                a,
+                b,
+                sprite.height,
+                (frame, sprite.num_frames),
+            )
+        };
+        // a panel that always faces the player
+        let facing = |x: f32, y: f32, frame| {
+            let (right, forward) = to_camera(x, y);
+            let half = width / 2.0 / PLANE_LEN;
+            panel((right - half, forward), (right + half, forward), frame);
+        };
+
+        let (x, y, out_x, out_y) = (
+            sprite.x,
+            sprite.y,
+            sprite.orientation_x,
+            sprite.orientation_y,
+        );
+        if sprite.num_frames == WALL_SPRITE_FRAMES {
+            let (side_x, side_y) = (-out_y * width / 2.0, out_x * width / 2.0);
+            panel(
+                to_camera(x - side_x, y - side_y),
+                to_camera(x + side_x, y + side_y),
+                0,
+            );
+            panel(
+                to_camera(x, y),
+                to_camera(x + out_x * width, y + out_y * width),
+                1,
+            );
+            let reach = width * LANTERN_AXIS;
+            facing(x + out_x * reach, y + out_y * reach, 2);
+        } else {
+            // Angle between the way the sprite faces and the direction to the player.
+            // Frame 0 = front (sprite facing you), then clockwise around the sprite.
+            let view_angle = unsafe { (POS_Y - y).atan2(POS_X - x) };
+            let turn = (view_angle - out_y.atan2(out_x)) / (2.0 * std::f32::consts::PI);
+            let frames = sprite.num_frames as f32;
+            facing(
+                x,
+                y,
+                (turn.rem_euclid(1.0) * frames).round() as u32 % sprite.num_frames,
+            );
         }
     }
 }
@@ -840,173 +782,92 @@ pub fn rotate_by(angle: f32) {
 
 #[wasm_bindgen]
 pub fn get_wall_texture_ptr() -> *mut u8 {
-    #[allow(static_mut_refs)]
-    unsafe {
-        if let Some(ref mut v) = WALL_TEX_VEC {
-            v.as_mut_ptr()
-        } else {
-            WALL_TEX_BUF.as_mut_ptr()
-        }
-    }
+    unsafe { WALL_TEX.ptr() }
 }
 
 #[wasm_bindgen]
 pub fn set_wall_texture_size(w: usize, h: usize) {
-    unsafe {
-        WALL_TEX_W = w;
-        WALL_TEX_H = h;
-    }
+    unsafe { WALL_TEX.finish(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn get_floor_texture_ptr() -> *mut u8 {
-    #[allow(static_mut_refs)]
-    unsafe {
-        if let Some(ref mut v) = FLOOR_TEX_VEC {
-            v.as_mut_ptr()
-        } else {
-            FLOOR_TEX_BUF.as_mut_ptr()
-        }
-    }
+    unsafe { FLOOR_TEX.ptr() }
 }
 
 #[wasm_bindgen]
 pub fn alloc_wall_texture(w: usize, h: usize) -> *mut u8 {
-    let bytes = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
-        Some(b) => b,
-        None => return std::ptr::null_mut(),
-    };
-    unsafe {
-        // allocate and zero-initialize
-        WALL_TEX_VEC = Some(vec![0u8; bytes]);
-        WALL_TEX_W = w;
-        WALL_TEX_H = h;
-        WALL_TEX_VEC.as_mut().unwrap().as_mut_ptr()
-    }
+    unsafe { WALL_TEX.alloc(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn alloc_floor_texture(w: usize, h: usize) -> *mut u8 {
-    let bytes = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
-        Some(b) => b,
-        None => return std::ptr::null_mut(),
-    };
-    unsafe {
-        FLOOR_TEX_VEC = Some(vec![0u8; bytes]);
-        FLOOR_TEX_W = w;
-        FLOOR_TEX_H = h;
-        FLOOR_TEX_VEC.as_mut().unwrap().as_mut_ptr()
-    }
+    unsafe { FLOOR_TEX.alloc(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn set_floor_texture_size(w: usize, h: usize) {
-    unsafe {
-        FLOOR_TEX_W = w;
-        FLOOR_TEX_H = h;
-    }
+    unsafe { FLOOR_TEX.finish(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn get_sky_texture_ptr() -> *mut u8 {
-    #[allow(static_mut_refs)]
-    unsafe {
-        if let Some(ref mut v) = SKY_TEX_VEC {
-            v.as_mut_ptr()
-        } else {
-            SKY_TEX_BUF.as_mut_ptr()
-        }
-    }
+    unsafe { SKY_TEX.ptr() }
 }
 
 #[wasm_bindgen]
 pub fn alloc_sky_texture(w: usize, h: usize) -> *mut u8 {
-    let bytes = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
-        Some(b) => b,
-        None => return std::ptr::null_mut(),
-    };
-    unsafe {
-        SKY_TEX_VEC = Some(vec![0u8; bytes]);
-        SKY_TEX_W = w;
-        SKY_TEX_H = h;
-        SKY_TEX_VEC.as_mut().unwrap().as_mut_ptr()
-    }
+    unsafe { SKY_TEX.alloc(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn set_sky_texture_size(w: usize, h: usize) {
-    unsafe {
-        SKY_TEX_W = w;
-        SKY_TEX_H = h;
-    }
+    unsafe { SKY_TEX.finish(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn get_ceiling_texture_ptr() -> *mut u8 {
-    #[allow(static_mut_refs)]
-    unsafe {
-        if let Some(ref mut v) = CEILING_TEX_VEC {
-            v.as_mut_ptr()
-        } else {
-            CEILING_TEX_BUF.as_mut_ptr()
-        }
-    }
+    unsafe { CEILING_TEX.ptr() }
 }
 
 #[wasm_bindgen]
 pub fn alloc_ceiling_texture(w: usize, h: usize) -> *mut u8 {
-    let bytes = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
-        Some(b) => b,
-        None => return std::ptr::null_mut(),
-    };
-    unsafe {
-        CEILING_TEX_VEC = Some(vec![0u8; bytes]);
-        CEILING_TEX_W = w;
-        CEILING_TEX_H = h;
-        CEILING_TEX_VEC.as_mut().unwrap().as_mut_ptr()
-    }
+    unsafe { CEILING_TEX.alloc(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn set_ceiling_texture_size(w: usize, h: usize) {
-    unsafe {
-        CEILING_TEX_W = w;
-        CEILING_TEX_H = h;
-    }
+    unsafe { CEILING_TEX.finish(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn alloc_sprite_texture(w: usize, h: usize) -> *mut u8 {
-    let bytes = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
-        Some(b) => b,
-        None => return std::ptr::null_mut(),
-    };
-    unsafe {
-        SPRITE_TEX_VEC = Some(vec![0u8; bytes]);
-        SPRITE_TEX_W = w;
-        SPRITE_TEX_H = h;
-        SPRITE_TEX_VEC.as_mut().unwrap().as_mut_ptr()
-    }
+    unsafe { SPRITE_TEX.alloc(w, h) }
 }
 
 #[wasm_bindgen]
 pub fn set_sprite_texture_size(w: usize, h: usize) {
     unsafe {
-        SPRITE_TEX_W = w;
-        SPRITE_TEX_H = h;
+        // Transparency comes from alpha. In an atlas without any, near-black pixels are transparent.
+        let px = &mut SPRITE_TEX.base.px;
+        let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
+        for p in px.chunks_exact_mut(4) {
+            if opaque && p[..3].iter().all(|&c| c <= 10) {
+                p[3] = 0;
+            }
+            // premultiply, so transparent pixels do not darken the edges when blended
+            let alpha = p[3] as u16;
+            p[..3]
+                .iter_mut()
+                .for_each(|c| *c = (*c as u16 * alpha / 255) as u8);
+        }
+        SPRITE_TEX.finish(w, h);
     }
 }
 
 #[wasm_bindgen]
 pub fn get_sprite_texture_ptr() -> *mut u8 {
-    #[allow(static_mut_refs)]
-    unsafe {
-        if let Some(ref mut v) = SPRITE_TEX_VEC {
-            v.as_mut_ptr()
-        } else {
-            SPRITE_TEX_BUF.as_mut_ptr()
-        }
-    }
+    unsafe { SPRITE_TEX.ptr() }
 }
 
 /// Clear all sprites from the world
@@ -1037,7 +898,6 @@ pub fn add_sprite(
         }
 
         let num_frames = num_frames.max(1);
-        let frame_width = 1.0 / num_frames as f32;
 
         // Normalize orientation vector
         let len = (orientation_x * orientation_x + orientation_y * orientation_y).sqrt();
@@ -1055,7 +915,6 @@ pub fn add_sprite(
                 orientation_x: norm_x,
                 orientation_y: norm_y,
                 num_frames,
-                frame_width,
                 height,
             });
         }
@@ -1108,10 +967,10 @@ fn place_wall_lamps(seed: u32) {
                             } else {
                                 (-1.0, 0.0)
                             };
-                            // 0.5 reaches the wall face, 0.2 more is the reach of the lamp arm
+                            // just off the wall face, so the wall does not hide the plate
                             add_sprite(
-                                x as f32 + 0.5 + dx * 0.7,
-                                y as f32 + 0.5 + dy * 0.7,
+                                x as f32 + 0.5 + dx * 0.505,
+                                y as f32 + 0.5 + dy * 0.505,
                                 0,
                                 dx,
                                 dy,
@@ -1134,7 +993,7 @@ pub fn init() {
         DIR_X = -1.0;
         DIR_Y = 0.0;
         PLANE_X = 0.0;
-        PLANE_Y = 0.66;
+        PLANE_Y = PLANE_LEN;
     }
     // Generate a new random map on each init (seeded from Date.now())
     new_map(0, 0, 0);
@@ -1470,9 +1329,89 @@ mod tests {
         [fb[i], fb[i + 1], fb[i + 2]]
     }
 
+    type Alloc = fn(usize, usize) -> *mut u8;
+    type Finish = fn(usize, usize);
+
+    /// Upload a texture the way the web page does. `colour` gives the RGBA of each pixel.
+    fn upload(
+        alloc: Alloc,
+        finish: Finish,
+        w: usize,
+        h: usize,
+        colour: impl Fn(usize, usize) -> [u8; 4],
+    ) {
+        let px: Vec<u8> = (0..w * h).flat_map(|i| colour(i % w, i / w)).collect();
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), alloc(w, h), px.len()) };
+        finish(w, h);
+    }
+
+    fn sprite_texture(w: usize, h: usize, colour: impl Fn(usize, usize) -> [u8; 4]) {
+        upload(alloc_sprite_texture, set_sprite_texture_size, w, h, colour);
+    }
+
     fn white_sprite_texture() {
-        alloc_sprite_texture(8, 1);
-        unsafe { SPRITE_TEX_VEC = Some(vec![255; 8 * 4]) };
+        sprite_texture(8, 1, |_, _| [255; 4]);
+    }
+
+    /// Black and white squares of one texel, the hardest pattern to shrink
+    fn checks(x: usize, y: usize) -> [u8; 4] {
+        [[0, 0, 0, 255], [255; 4]][(x + y) % 2]
+    }
+
+    /// Difference between the brightest and the darkest of these pixels
+    fn spread(pixels: impl Iterator<Item = [u8; 3]>) -> u8 {
+        let (min, max) = pixels.fold((255, 0), |(min, max), p| (p[0].min(min), p[0].max(max)));
+        max - min
+    }
+
+    #[test]
+    fn far_textures_are_smooth() {
+        let _guard = lock();
+        upload(alloc_wall_texture, set_wall_texture_size, 256, 256, checks);
+        upload(
+            alloc_floor_texture,
+            set_floor_texture_size,
+            256,
+            256,
+            checks,
+        );
+        load(
+            &["#######", "#.....#", "#.....#", "#.....#", "#######"],
+            5.5,
+            2.5,
+        );
+        let fb = frame();
+        unsafe { WALL_TEX = Texture::new() };
+        // the end wall is 4.5 away, so a pixel covers about three texels
+        let wall = (WIDTH / 2 - 20..WIDTH / 2 + 20)
+            .flat_map(|x| (HEIGHT / 2 - 20..HEIGHT / 2 + 20).map(move |y| (x, y)));
+        let wall = spread(wall.map(|(x, y)| pixel(&fb, x, y)));
+        assert!(wall < 30, "wall pixels differ by {wall}");
+        // floor row about 3 cells away
+        let row = HEIGHT / 2 + HEIGHT / 6;
+        let floor = spread((WIDTH / 2 - 40..WIDTH / 2 + 40).map(|x| pixel(&fb, x, row)));
+        assert!(floor < 30, "floor pixels differ by {floor}");
+    }
+
+    #[test]
+    fn slanted_wall_edges_are_blended() {
+        let _guard = lock();
+        upload(alloc_wall_texture, set_wall_texture_size, 1, 1, |_, _| {
+            [255; 4]
+        });
+        load(&["#######", "#.....#", "#######"], 5.5, 1.5);
+        let fb = frame();
+        unsafe { WALL_TEX = Texture::new() };
+        // The side wall gets lower towards the middle of the screen. Its top edge is a run of steps
+        // unless the pixels on it mix wall and sky.
+        let mixed = (WIDTH / 4..WIDTH / 3)
+            .filter(|&x| {
+                let top = cast_column(x, HEIGHT as f32 / 2.0).top as usize;
+                let [sky, edge, wall] = [top - 1, top, top + 1].map(|y| pixel(&fb, x, y)[2]);
+                edge.abs_diff(sky) > 5 && edge.abs_diff(wall) > 5
+            })
+            .count();
+        assert!(mixed > 20, "only {mixed} blended edge pixels");
     }
 
     #[test]
@@ -1584,21 +1523,11 @@ mod tests {
         let _guard = lock();
         load(&["#######", "#.....#", "#######"], 5.5, 1.5);
         // 1x4 texture: red top row, the rest green
-        unsafe {
-            WALL_TEX_VEC = Some(
-                [
-                    [255, 0, 0, 255],
-                    [0, 255, 0, 255],
-                    [0, 255, 0, 255],
-                    [0, 255, 0, 255],
-                ]
-                .concat(),
-            );
-        }
-        set_wall_texture_size(1, 4);
+        upload(alloc_wall_texture, set_wall_texture_size, 1, 4, |_, y| {
+            [[255, 0, 0, 255], [0, 255, 0, 255]][y.min(1)]
+        });
         let fb = frame();
-        unsafe { WALL_TEX_VEC = None };
-        set_wall_texture_size(64, 64);
+        unsafe { WALL_TEX = Texture::new() };
         // lower half of the centre column: once the wall starts, no red
         let red: Vec<usize> = (HEIGHT / 2..HEIGHT)
             .filter(|&y| pixel(&fb, WIDTH / 2, y)[0] > pixel(&fb, WIDTH / 2, y)[1])
@@ -1629,32 +1558,86 @@ mod tests {
     }
 
     #[test]
-    fn wall_sprites_show_the_side_the_player_sees() {
+    fn sprite_frames_do_not_bleed_into_each_other() {
         let _guard = lock();
-        // One colour per half frame. Red is the side facing the wall, green faces the room.
-        alloc_sprite_texture(120, 40);
-        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
-        let (blue, white) = ([0, 0, 255, 255], [255, 255, 255, 255]);
-        let row = [red, green, blue, blue, white, white]
-            .map(|c| c.repeat(20))
-            .concat();
-        unsafe { SPRITE_TEX_VEC = Some(row.repeat(40)) };
-        let room = ["#######", "#.....#", "#.....#", "#.....#", "#######"];
-        // Colours left and right of the middle of a sprite at (2.5, 2.5), seen from x = 5.5
-        let view = |facing_x: f32, facing_y: f32| {
-            load(&room, 5.5, 2.5);
-            add_sprite(2.5, 2.5, 0, facing_x, facing_y, WALL_SPRITE_FRAMES, 0.8);
-            let fb = frame();
-            [-10, 10]
-                .map(|dx| pixel(&fb, (WIDTH as i32 / 2 + dx) as usize, HEIGHT / 2).map(|c| c > 60))
+        // 8 frames of 16x16: the front one is green, its neighbours are red
+        sprite_texture(128, 16, |x, _| {
+            [[0, 255, 0, 255], [255, 0, 0, 255]][(x / 16).min(1)]
+        });
+        load(&["#######", "#.....#", "#######"], 5.5, 1.5);
+        add_sprite(1.5, 1.5, 0, 1.0, 0.0, 8, 0.8);
+        let without_red = frame()
+            .chunks(4)
+            .all(|p| p[0] <= p[1].max(p[2]) || p[1] == p[2]);
+        assert!(without_red, "the next frame shows at the edge");
+    }
+
+    /// Screen columns that one part of a wall sprite covers, with the other parts transparent.
+    fn part_columns(part: usize) -> (f32, f32) {
+        sprite_texture(96, 64, |x, _| [[0; 4], [255; 4]][(x / 32 == part) as usize]);
+        let with = frame();
+        let sprites = unsafe { SPRITES.take() };
+        let without = frame();
+        unsafe { SPRITES = sprites };
+        let changed = |&x: &usize| (0..HEIGHT).any(|y| pixel(&with, x, y) != pixel(&without, x, y));
+        let columns: Vec<usize> = (0..WIDTH).filter(changed).collect();
+        (columns[0] as f32, *columns.last().unwrap() as f32)
+    }
+
+    #[test]
+    fn wall_sprites_stay_on_the_wall_from_every_angle() {
+        let _guard = lock();
+        let room = [
+            "#######", "#.....#", "#.....#", "#.....#", "#.....#", "#.....#", "#######",
+        ];
+        let (x, y) = (1.005, 3.5); // on the wall at x = 1, facing +x
+        let column = |x: f32, y: f32| {
+            let (right, forward) = to_camera(x, y);
+            WIDTH as f32 / 2.0 * (1.0 + right / forward)
         };
-        let (red, green) = ([true, false, false], [false, true, false]);
-        let (blue, white) = ([false, false, true], [true, true, true]);
-        assert_eq!(view(1.0, 0.0), [white, white], "front");
-        assert_eq!(view(1.0, 1.0), [blue, blue], "three-quarter");
-        // Facing -x, the player has +y on the right: a lamp facing +y has its wall on the left
-        assert_eq!(view(0.0, 1.0), [red, green], "wall on the left");
-        assert_eq!(view(0.0, -1.0), [green, red], "wall on the right");
+        for degrees in [-80, -60, -30, -10, 0, 10, 30, 60, 80] {
+            for distance in [0.8, 2.2] {
+                let at = format!("{degrees} degrees, distance {distance}");
+                let angle = (degrees as f32).to_radians();
+                load(
+                    &room,
+                    x + distance * angle.cos(),
+                    y + distance * angle.sin(),
+                );
+                rotate_by(angle);
+                add_sprite(x, y, 0, 1.0, 0.0, WALL_SPRITE_FRAMES, 0.8);
+                let width = 0.8 * 0.5 * 2.0 * PLANE_LEN * HEIGHT as f32 / WIDTH as f32;
+
+                let (left, right) = part_columns(0);
+                let edges = [column(x, y - width / 2.0), column(x, y + width / 2.0)];
+                let plate = (edges[0].min(edges[1]), edges[0].max(edges[1]));
+                assert!(
+                    (left - plate.0).abs() < 3.0,
+                    "{at}: plate starts at {left}, not {plate:?}"
+                );
+                assert!(
+                    (right - plate.1).abs() < 3.0,
+                    "{at}: plate ends at {right}, not {plate:?}"
+                );
+
+                if degrees != 0 {
+                    let (left, right) = part_columns(1);
+                    let root = if degrees < 0 { left } else { right };
+                    let wall = column(x, y);
+                    assert!(
+                        (root - wall).abs() < 3.0,
+                        "{at}: arm starts at {root}, wall at {wall}"
+                    );
+                }
+
+                let (left, right) = part_columns(2);
+                let axis = column(x + width * LANTERN_AXIS, y);
+                assert!(
+                    ((left + right) / 2.0 - axis).abs() < 3.0,
+                    "{at}: lantern is off the arm"
+                );
+            }
+        }
     }
 
     #[test]
