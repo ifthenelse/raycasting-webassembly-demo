@@ -83,11 +83,7 @@ const fs = require('fs');
   // rotate precisely by 75 degrees (clockwise = negative radians)
   const desiredDeg = 75;
   const desiredRad = -((desiredDeg * Math.PI) / 180.0);
-  // dispatch a CustomEvent that main.js listens to and performs the rotation
-  await page.evaluate(
-    (r) => window.dispatchEvent(new CustomEvent('rotate_by', { detail: r })),
-    desiredRad
-  );
+  await page.evaluate((r) => window.wasm.rotate_by(r), desiredRad);
   await page.keyboard.up('ArrowUp');
   await sleep(100);
   await capture('after_move_and_turn_75deg');

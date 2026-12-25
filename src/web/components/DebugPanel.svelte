@@ -116,7 +116,7 @@
     const seed = Number(seedInput) || 0;
     try {
       pkg.regenerate_map(seed);
-      lastSeed.set(seed);
+      lastSeed.set(pkg.get_map_seed());
     } catch (e) {
       console.error('regenerate_map failed', e);
     }
@@ -140,7 +140,7 @@
           } catch (e) {}
         }, 50);
       }
-      lastSeed.set(seed);
+      lastSeed.set(pkg.get_map_seed());
     } catch (e) {
       console.error('regen failed', e);
     }
@@ -263,6 +263,7 @@
   input[type='text'],
   input[type='number'] {
     flex: 1;
+    min-width: 0;
     padding: 4px;
   }
   textarea {

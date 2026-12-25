@@ -54,7 +54,7 @@
   let mapH = 0;
   // Overlay display settings
   const MAP_CELL_PX = 32; // pixels per map cell (scale) — increased for larger overlay
-  const COLLIDE_RADIUS = 0.15; // must match Rust `collide_radius`
+  const COLLIDE_RADIUS = 0.15; // must match Rust `COLLIDE_RADIUS`
 
   function ensureViews(w, h) {
     if (!memory) return;
@@ -82,15 +82,7 @@
         mapPtr = ptr;
         mapW = mw;
         mapH = mh;
-          mapView = new Int32Array(memory.buffer, mapPtr, mapW * mapH);
-          // Resize the overlay canvas to a larger scale for clearer hitbox display
-          if (mapCanvas) {
-            mapCanvas.width = mapW * MAP_CELL_PX;
-            mapCanvas.height = mapH * MAP_CELL_PX;
-            // keep CSS display size reasonable
-            mapCanvas.style.width = `${mapCanvas.width}px`;
-            mapCanvas.style.height = `${mapCanvas.height}px`;
-          }
+        mapView = new Int32Array(memory.buffer, mapPtr, mapW * mapH);
       }
     } catch (e) {
       console.warn('updateMapView failed', e);
@@ -110,6 +102,11 @@
       ctx.font = '12px monospace';
       ctx.fillText('no map', 8, 16);
       return;
+    }
+    // The canvas is new each time the sidebar opens, so check its size here
+    if (mapCanvas.width !== mapW * MAP_CELL_PX || mapCanvas.height !== mapH * MAP_CELL_PX) {
+      mapCanvas.width = mapW * MAP_CELL_PX;
+      mapCanvas.height = mapH * MAP_CELL_PX;
     }
     const cellW = mapCanvas.width / mapW;
     const cellH = mapCanvas.height / mapH;
@@ -279,58 +276,36 @@
     return new Uint8Array(buf, ptr, len);
   }
 
+  // Keys currently down. Opposite keys cancel out until one is released.
+  const held = new Set();
+  const anyHeld = (...codes) => codes.some((code) => held.has(code));
+  function readInputs() {
+    forward = anyHeld('ArrowUp', 'KeyW') - anyHeld('ArrowDown', 'KeyS');
+    turn = anyHeld('ArrowLeft', 'KeyA') - anyHeld('ArrowRight', 'KeyD');
+    strafe = anyHeld('Period') - anyHeld('Comma');
+    jump = Number(anyHeld('Space'));
+    walking = anyHeld('ShiftLeft', 'ShiftRight');
+  }
+
   // Bind key handlers to a specific element (canvas) so game controls
   // are only active while that element is focused.
   function bindKeys(target) {
     if (!target) return () => {};
     const down = (e) => {
-      if (e.code === 'ArrowUp' || e.code === 'KeyW') forward = 1;
-      if (e.code === 'ArrowDown' || e.code === 'KeyS') forward = -1;
-      if (e.code === 'ArrowLeft' || e.code === 'KeyA') turn = 1;
-      if (e.code === 'ArrowRight' || e.code === 'KeyD') turn = -1;
-      if (e.code === 'Comma') strafe = -1;
-      if (e.code === 'Period') strafe = 1;
-      if (e.code === 'Space') {
-        jump = 1;
-        // prevent page scroll when space pressed while focused
-        e.preventDefault();
-      }
-      if (e.code === 'ShiftLeft') {
-        walking = true;
-      }
-      if (e.code === 'KeyM') {
-        try {
-          pkg.regenerate_map(0);
-          setTimeout(() => drawMapOverlay(), 10);
-        } catch (e) {}
+      // leave browser shortcuts alone
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // prevent page scroll while the game is focused
+      if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+      held.add(e.code);
+      readInputs();
+      if (e.code === 'KeyM' && !e.repeat) {
+        pkg.regenerate_map(0);
+        lastSeed.set(pkg.get_map_seed());
       }
     };
     const up = (e) => {
-      if (e.code === 'ArrowUp' || e.code === 'KeyW') {
-        if (forward > 0) forward = 0;
-      }
-      if (e.code === 'ArrowDown' || e.code === 'KeyS') {
-        if (forward < 0) forward = 0;
-      }
-      if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
-        if (turn > 0) turn = 0;
-      }
-      if (e.code === 'ArrowRight' || e.code === 'KeyD') {
-        if (turn < 0) turn = 0;
-      }
-      if (e.code === 'Comma') {
-        if (strafe < 0) strafe = 0;
-      }
-      if (e.code === 'Period') {
-        if (strafe > 0) strafe = 0;
-      }
-      if (e.code === 'Space') {
-        if (jump > 0) jump = 0;
-        e.preventDefault();
-      }
-      if (e.code === 'ShiftLeft') {
-        walking = false;
-      }
+      held.delete(e.code);
+      readInputs();
     };
     target.addEventListener('keydown', down);
     target.addEventListener('keyup', up);
@@ -352,8 +327,6 @@
 
     canvas.width = w;
     canvas.height = h;
-    canvas.style.width = `${w * 3}px`;
-    canvas.style.height = `${h * 3}px`;
 
     const ctx = canvas.getContext('2d');
 
@@ -456,10 +429,8 @@
           unbind = null;
         }
         // clear movement inputs when unfocused
-        forward = 0;
-        turn = 0;
-        strafe = 0;
-        jump = 0;
+        held.clear();
+        readInputs();
       };
       canvas.addEventListener('focus', onFocusHandler);
       canvas.addEventListener('blur', onBlurHandler);
@@ -474,10 +445,7 @@
       console.warn('App.svelte: canvas ref is null in onMount');
     }
 
-    // record the initial seed used by wasm.init() as a best-effort
-    try {
-      lastSeed.set(Date.now());
-    } catch (e) {}
+    lastSeed.set(pkg.get_map_seed());
 
     // expose printMap
     window.printMap = function printMap() {
@@ -507,6 +475,7 @@
     // animation frame
     let perfFrameCount = 0,
       perfAccumMs = 0,
+      perfStart = performance.now(),
       perfMs = 0,
       perfFps = 0;
 
@@ -530,7 +499,8 @@
       perfFrameCount++;
       if (perfFrameCount >= 30) {
         perfMs = perfAccumMs / perfFrameCount;
-        perfFps = 1000 / (perfMs || 1);
+        perfFps = (1000 * perfFrameCount) / (now - perfStart);
+        perfStart = now;
         perfAccumMs = 0;
         perfFrameCount = 0;
       }
@@ -576,11 +546,8 @@
   </div>
 
   {#if $showSidebar}
-    <div id="sidebarWrapper" style="display:flex; flex-direction:column; gap:8px;">
-      <aside
-        id="sidebar"
-        style="width: {$sidebarWidth}px; transition: width 160ms ease; position:relative;"
-      >
+    <div id="sidebarWrapper" style="width: {$sidebarWidth}px">
+      <aside id="sidebar">
         <button
           id="sidebarHandle"
           aria-label="Resize sidebar"
@@ -611,7 +578,7 @@
     gap: 16px;
     align-items: flex-start;
     justify-content: center;
-    height: 100vh;
+    min-height: 100vh;
     padding: 12px;
     box-sizing: border-box;
   }
@@ -620,18 +587,30 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 0;
   }
   #stage #screen {
     image-rendering: pixelated;
     border: 2px solid #444;
     display: block;
-    max-width: calc(100vw - 380px);
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 964px; /* 3x the 320px framebuffer, plus the border */
     height: auto;
   }
+  #sidebarWrapper {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    max-width: 50%;
+    transition: width 160ms ease;
+  }
   #mapOverlay {
-    width: 160px;
-    height: 160px;
+    box-sizing: border-box;
+    max-width: 100%;
+    height: auto;
     border: 1px solid #333;
     background: #000;
   }
@@ -646,8 +625,20 @@
     cursor: ew-resize;
   }
   #sidebar {
-    width: 500px;
+    position: relative;
+    width: 100%;
     max-height: calc(100vh - 24px);
     overflow: auto;
+  }
+  @media (max-width: 800px) {
+    #container {
+      flex-direction: column;
+    }
+    #stage,
+    #sidebarWrapper {
+      flex: none;
+      width: 100% !important; /* over the dragged width */
+      max-width: 100%;
+    }
   }
 </style>
