@@ -31,7 +31,7 @@ All of this is fixed in this change. What remains is outside the code: domain au
 | Element          | Before                        | After                                                                                                                                          |
 | ---------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | Title            | "Super Simple WASM Raycaster" | "WebAssembly Raycaster in Rust – Play in Your Browser" (52 chars)                                                                              |
-| Meta description | none                          | 175-char summary naming Rust, WebAssembly, the feature set and 320×200. It may be truncated at around 160 chars, but the key terms come first. |
+| Meta description | none                          | 175-char summary naming Rust, WebAssembly, the feature set and 640×400. It may be truncated at around 160 chars, but the key terms come first. |
 | H1               | none                          | "WebAssembly Raycaster in Rust"                                                                                                                |
 | Body text        | 0 words                       | About 280 words: controls, features, how raycasting works, why Rust + WASM, source link                                                        |
 | Structured data  | none                          | `WebApplication` + `VideoGame`, `SoftwareSourceCode`, `FAQPage` (JSON-LD, static in HTML)                                                      |

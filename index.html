@@ -6,7 +6,7 @@
     <title>WebAssembly Raycaster in Rust – Play in Your Browser</title>
     <meta
       name="description"
-      content="Play a textured, Wolfenstein-style raycasting engine written in Rust and compiled to WebAssembly. Procedural maps, sprites, skybox and jumping, rendered on the CPU at 320×200."
+      content="Play a textured, Wolfenstein-style raycasting engine written in Rust and compiled to WebAssembly. Procedural maps, sprites, skybox and jumping, rendered on the CPU at 640×400."
     />
     <link rel="canonical" href="https://ifthenelse.github.io/raycasting-webassembly-demo/" />
     <link rel="icon" type="image/png" href="./favicon.png" />
@@ -85,7 +85,7 @@
                 "name": "Does it use WebGL or the GPU?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "No. All rendering happens on the CPU inside WebAssembly at 320×200. The browser canvas is only used to display the finished frame."
+                  "text": "No. All rendering happens on the CPU inside WebAssembly at 640×400. The browser canvas is only used to display the finished frame."
                 }
               }
             ]
@@ -135,7 +135,7 @@
       <p>
         This is a Wolfenstein-style raycasting engine written in Rust and compiled to WebAssembly
         with <code>wasm-bindgen</code>. It renders textured walls, floors, ceilings, a skybox and
-        sprites on the CPU at 320×200, then copies the frame to a canvas. Click the game view above
+        sprites on the CPU at 640×400, then copies the frame to a canvas. Click the game view above
         to focus it and start moving.
       </p>
 

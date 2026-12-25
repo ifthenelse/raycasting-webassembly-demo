@@ -5,11 +5,19 @@ rather than editing several version sources by hand. Format: [Keep a Changelog](
 
 ## [Unreleased]
 
+### Changed
+
+- The game renders at 640×400 instead of 320×200, at the same frame time in the benchmark. It uses
+  about 31 MB more memory for the smaller texture copies.
+
 ### Fixed
 
+- Textures stay clean when they are far away or seen at an angle, and wall edges are smooth.
+- Lamps are attached to the wall from every angle: the plate lies on the wall, the arm sticks out of
+  it and the lantern hangs at its end.
 - Maps are random again: every load and every `M` press used to give the same map.
 - Walls hide the lamps behind them, and lamps hang on the side of the wall they face.
-- Lamps are drawn whole. The atlas holds three views, but it was cut into eight strips.
+- Lamps are drawn whole. The atlas holds three frames, but it was cut into eight strips.
 - The player no longer gets stuck or boxed in after a new map, and small or huge map sizes no
   longer crash the renderer.
 - The bottom row of walls and the horizon during a jump no longer show the top row of the texture.

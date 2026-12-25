@@ -512,6 +512,7 @@
       // small overlay (toggleable)
       if ($showStats) {
         ctx.save();
+        ctx.scale(w / 320, w / 320); // laid out for a 320px wide canvas
         ctx.fillStyle = 'rgba(0,0,0,0.45)';
         ctx.fillRect(4, 4, 120, 20);
         ctx.fillStyle = '#0f0';
@@ -591,12 +592,12 @@
     min-width: 0;
   }
   #stage #screen {
-    image-rendering: pixelated;
+    image-rendering: auto; /* smooth: the page rarely shows the frame at a whole multiple */
     border: 2px solid #444;
     display: block;
     box-sizing: border-box;
     width: 100%;
-    max-width: 964px; /* 3x the 320px framebuffer, plus the border */
+    max-width: 964px; /* 1.5x the 640px framebuffer, plus the border */
     height: auto;
   }
   #sidebarWrapper {

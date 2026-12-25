@@ -198,7 +198,6 @@ Provide individual images with naming convention:
 - **Animated sprites:** Cycle through frames over time
 - **Freestanding sprites:** Objects not attached to walls
 - **Multiple sprite atlases:** Different textures for different types
-- **Alpha channel transparency:** Better transparency than luminance threshold
 - **Sprite scaling:** Variable sizes per sprite instance
 - **Billboarding:** Always face camera (different from current system)
 
@@ -223,15 +222,8 @@ Provide individual images with naming convention:
 
 ### Transparency Handling
 
-Currently using luminance threshold:
-
-```rust
-if r > 10 || g > 10 || b > 10 {
-    // Draw pixel
-}
-```
-
-For better results, modify to check alpha channel in RGBA textures.
+The renderer blends with the alpha channel of the atlas. If no pixel of the atlas is transparent,
+pixels with RGB values of 10 or less become transparent.
 
 ## Conclusion
 
