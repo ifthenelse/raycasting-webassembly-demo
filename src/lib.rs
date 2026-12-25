@@ -22,6 +22,10 @@ const FB_SIZE: usize = WIDTH * HEIGHT * 4;
 // Runtime-generated map: 1 = wall, 0 = empty
 static mut MAP_W: usize = 8;
 static mut MAP_H: usize = 8;
+static mut MAP_SEED: u32 = 0;
+// Requested map sizes are clamped to this range (outer walls included)
+const MAP_MIN: usize = 5;
+const MAP_MAX: usize = 128;
 static mut WORLD_MAP_VEC: Option<Vec<i32>> = None;
 static mut CEILING_MAP_VEC: Option<Vec<i32>> = None;
 
@@ -31,6 +35,11 @@ extern "C" {
     fn date_now() -> f64;
 }
 
+// `as u32` alone saturates: Date.now() is larger than u32::MAX, so every seed would be the same.
+fn clock_seed(now_ms: f64) -> u32 {
+    (now_ms as u64 as u32).max(1)
+}
+
 // Small LCG for deterministic pseudo-randomness seeded with Date.now()
 fn lcg_next(seed: &mut u32) -> u32 {
     *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -38,9 +47,6 @@ fn lcg_next(seed: &mut u32) -> u32 {
 }
 
 fn generate_map(w: usize, h: usize, mut seed: u32) {
-    if w == 0 || h == 0 {
-        return;
-    }
     let mut v = vec![0i32; w * h];
     let mut ceiling_v = vec![0i32; w * h];
 
@@ -65,6 +71,9 @@ fn generate_map(w: usize, h: usize, mut seed: u32) {
         }
     }
 
+    // always leave at least one open cell for the player
+    v[w + 1] = 0;
+
     // Add random ceilings in open areas (creates enclosed rooms)
     // Only add ceilings in cells that are not walls themselves
     for y in 2..(h - 2) {
@@ -85,6 +94,67 @@ fn generate_map(w: usize, h: usize, mut seed: u32) {
         WORLD_MAP_VEC = Some(v);
         CEILING_MAP_VEC = Some(ceiling_v);
     }
+}
+
+/// Cells of the largest connected open area, so the player never starts boxed in.
+fn largest_open_area() -> Vec<(i32, i32)> {
+    let (w, h) = unsafe { (MAP_W as i32, MAP_H as i32) };
+    let mut seen = vec![false; (w * h) as usize];
+    let mut best = Vec::new();
+    for start in 0..w * h {
+        let mut area = Vec::new();
+        let mut todo = vec![(start % w, start / w)];
+        while let Some((x, y)) = todo.pop() {
+            if map_at(x, y) != 0 || std::mem::replace(&mut seen[(y * w + x) as usize], true) {
+                continue;
+            }
+            area.push((x, y));
+            todo.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
+        }
+        if area.len() > best.len() {
+            best = area;
+        }
+    }
+    best
+}
+
+/// Keep the player where they are if they can move from there, otherwise move them to open ground.
+fn place_player() {
+    let area = largest_open_area();
+    unsafe {
+        let cell = (POS_X as i32, POS_Y as i32);
+        let inside = area.contains(&cell);
+        if inside && is_position_clear(POS_X, POS_Y, COLLIDE_RADIUS) {
+            return;
+        }
+        let (x, y) = if inside { cell } else { area[0] };
+        POS_X = x as f32 + 0.5;
+        POS_Y = y as f32 + 0.5;
+    }
+}
+
+/// Build a map with its player position and lamps. A zero width, height or seed means "pick one".
+fn new_map(w: usize, h: usize, seed: u32) {
+    let seed = if seed == 0 {
+        clock_seed(date_now())
+    } else {
+        seed
+    };
+    unsafe { MAP_SEED = seed };
+    let mut s = seed;
+    let w = if w == 0 {
+        8 + (lcg_next(&mut s) % 13) as usize // 8..20
+    } else {
+        w.clamp(MAP_MIN, MAP_MAX)
+    };
+    let h = if h == 0 {
+        8 + (lcg_next(&mut s) % 9) as usize // 8..16
+    } else {
+        h.clamp(MAP_MIN, MAP_MAX)
+    };
+    generate_map(w, h, s);
+    place_player();
+    place_wall_lamps(s);
 }
 
 static mut FRAMEBUFFER: [u8; FB_SIZE] = [0; FB_SIZE];
@@ -132,6 +202,19 @@ struct Sprite {
 }
 
 static mut SPRITES: Option<Vec<Sprite>> = None;
+
+// Wall-mounted sprites have three views, drawn with the wall on the left: side, three-quarter,
+// front. The renderer mirrors them when the wall is on the right.
+const WALL_SPRITE_FRAMES: u32 = 3;
+
+/// Frame and mirroring of a wall sprite seen at `angle` (0..2π) from the direction it faces.
+fn wall_sprite_view(angle: f32) -> (u32, bool) {
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let mirrored = angle < PI;
+    let from_front = if mirrored { angle } else { 2.0 * PI - angle };
+    let steps = (from_front / FRAC_PI_4).round() as u32; // 0 = front, 1 = 45°, 2 or more = side
+    (2 - steps.min(2), mirrored)
+}
 
 // Player state
 static mut POS_X: f32 = 2.5;
@@ -190,8 +273,9 @@ fn sample_bilinear(tex: &[u8], tex_w: usize, tex_h: usize, u: f32, v: f32) -> (u
     if tex.is_empty() || tex_w == 0 || tex_h == 0 {
         return (100, 100, 100);
     }
-    let u = u.fract().abs();
-    let v = v.fract().abs();
+    // clamp, not fract: 1.0 is the last texel, and wrapping it would show the opposite edge
+    let u = u.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
     let fx = u * (tex_w as f32 - 1.0).max(0.0);
     let fy = v * (tex_h as f32 - 1.0).max(0.0);
     let x0 = (fx.floor() as usize).min(tex_w.saturating_sub(1));
@@ -264,6 +348,8 @@ fn render_scene() {
     // store per-column wall top (draw_start) so ceiling rendering can be clipped to walls
     let mut draw_ends: Vec<i32> = vec![HEIGHT as i32; WIDTH];
     let mut draw_starts: Vec<i32> = vec![0; WIDTH];
+    // per-column wall distance, so walls hide the sprites behind them
+    let mut wall_dists: Vec<f32> = vec![f32::INFINITY; WIDTH];
 
     let (pos_x, pos_y, dir_x, dir_y, plane_x, plane_y) =
         unsafe { (POS_X, POS_Y, DIR_X, DIR_Y, PLANE_X, PLANE_Y) };
@@ -421,6 +507,7 @@ fn render_scene() {
         if x >= 0 && (x as usize) < WIDTH {
             draw_ends[x as usize] = draw_end;
             draw_starts[x as usize] = draw_start;
+            wall_dists[x as usize] = perp_wall_dist;
         }
     }
 
@@ -519,14 +606,21 @@ fn render_scene() {
 
     // Render sprites
     render_sprites(
-        center, &draw_ends, pos_x, pos_y, dir_x, dir_y, plane_x, plane_y,
+        center,
+        &wall_dists,
+        pos_x,
+        pos_y,
+        dir_x,
+        dir_y,
+        plane_x,
+        plane_y,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_sprites(
     center: f32,
-    z_buffer: &[i32],
+    wall_dists: &[f32],
     pos_x: f32,
     pos_y: f32,
     dir_x: f32,
@@ -585,8 +679,8 @@ fn render_sprites(
             let transform_x = inv_det * (dir_y * sprite_x - dir_x * sprite_y);
             let transform_y = inv_det * (-plane_y * sprite_x + plane_x * sprite_y);
 
-            // Skip sprites behind the camera
-            if transform_y <= 0.0 {
+            // Skip sprites behind the camera, or so close that they would be scaled without limit
+            if transform_y <= 0.1 {
                 continue;
             }
 
@@ -620,11 +714,15 @@ fn render_sprites(
             }
 
             // Map angle to frame index
-            // Frame 0 = front (sprite facing you)
-            // Frames progress clockwise around the sprite
-            let angle_per_frame = 2.0 * std::f32::consts::PI / sprite.num_frames as f32;
-            let frame_index = ((relative_angle + angle_per_frame * 0.5) / angle_per_frame) as u32
-                % sprite.num_frames;
+            let (frame_index, mirrored) = if sprite.num_frames == WALL_SPRITE_FRAMES {
+                wall_sprite_view(relative_angle)
+            } else {
+                // Frame 0 = front (sprite facing you)
+                // Frames progress clockwise around the sprite
+                let angle_per_frame = 2.0 * std::f32::consts::PI / sprite.num_frames as f32;
+                let frame = (relative_angle + angle_per_frame * 0.5) / angle_per_frame;
+                (frame as u32 % sprite.num_frames, false)
+            };
 
             // Calculate sprite screen position
             let sprite_screen_x = ((WIDTH as f32) / 2.0) * (1.0 + transform_x / transform_y);
@@ -636,8 +734,9 @@ fn render_sprites(
             let draw_start_y = (-sprite_height / 2.0 + center) as i32;
             let draw_end_y = (sprite_height / 2.0 + center) as i32;
 
-            // Calculate sprite width (assume 1:1 aspect ratio for now)
-            let sprite_width = sprite_height;
+            // Calculate sprite width from the shape of one atlas frame
+            let frame_aspect = SPRITE_TEX_W as f32 * sprite.frame_width / SPRITE_TEX_H as f32;
+            let sprite_width = sprite_height * frame_aspect;
             let draw_start_x = (-sprite_width / 2.0 + sprite_screen_x) as i32;
             let draw_end_x = (sprite_width / 2.0 + sprite_screen_x) as i32;
 
@@ -654,19 +753,11 @@ fn render_sprites(
                     continue;
                 }
 
-                // Check Z-buffer - only draw if sprite is in front of wall
-                if transform_y >= 0.0 && stripe >= 0 && (stripe as usize) < z_buffer.len() {
-                    // Calculate perpendicular distance for depth comparison
-                    // We need to compare against wall distances stored in z_buffer
-                    // z_buffer stores draw_end (bottom of wall), we need to check if sprite
-                    // is closer than the wall at this column
-
-                    // For a proper depth test, we'd store actual wall distances
-                    // For now, we'll use a simple heuristic: if the wall extends below
-                    // the sprite's bottom, the wall is likely in front
-
+                // Only draw the columns where the sprite is in front of the wall
+                if transform_y < wall_dists[stripe as usize] {
                     // Calculate texture X coordinate within the frame
                     let tex_x = ((stripe - draw_start_x) as f32 / sprite_width).clamp(0.0, 1.0);
+                    let tex_x = if mirrored { 1.0 - tex_x } else { tex_x };
                     let u = frame_u_start + tex_x * sprite.frame_width;
 
                     // Draw sprite column
@@ -945,11 +1036,8 @@ pub fn add_sprite(
             SPRITES = Some(Vec::new());
         }
 
-        let frame_width = if num_frames > 0 {
-            1.0 / num_frames as f32
-        } else {
-            1.0
-        };
+        let num_frames = num_frames.max(1);
+        let frame_width = 1.0 / num_frames as f32;
 
         // Normalize orientation vector
         let len = (orientation_x * orientation_x + orientation_y * orientation_y).sqrt();
@@ -1010,15 +1098,26 @@ fn place_wall_lamps(seed: u32) {
                             .count();
 
                         if open_sides > 0 && open_sides <= 2 {
-                            if north_open {
-                                add_sprite(x as f32 + 0.5, y as f32 + 0.9, 0, 0.0, -1.0, 8, 0.8);
+                            // Direction from the wall into the open cell
+                            let (dx, dy) = if north_open {
+                                (0.0, -1.0)
                             } else if south_open {
-                                add_sprite(x as f32 + 0.5, y as f32 + 0.1, 0, 0.0, 1.0, 8, 0.8);
+                                (0.0, 1.0)
                             } else if east_open {
-                                add_sprite(x as f32 + 0.1, y as f32 + 0.5, 0, 1.0, 0.0, 8, 0.8);
-                            } else if west_open {
-                                add_sprite(x as f32 + 0.9, y as f32 + 0.5, 0, -1.0, 0.0, 8, 0.8);
-                            }
+                                (1.0, 0.0)
+                            } else {
+                                (-1.0, 0.0)
+                            };
+                            // 0.5 reaches the wall face, 0.2 more is the reach of the lamp arm
+                            add_sprite(
+                                x as f32 + 0.5 + dx * 0.7,
+                                y as f32 + 0.5 + dy * 0.7,
+                                0,
+                                dx,
+                                dy,
+                                WALL_SPRITE_FRAMES,
+                                0.8,
+                            );
                         }
                     }
                 }
@@ -1029,12 +1128,6 @@ fn place_wall_lamps(seed: u32) {
 
 #[wasm_bindgen]
 pub fn init() {
-    // Generate a new random map on each init (seeded from Date.now())
-    let mut seed = date_now() as u32;
-    let map_w = 8 + (lcg_next(&mut seed) % 13) as usize; // 8..20
-    let map_h = 8 + (lcg_next(&mut seed) % 9) as usize; // 8..16
-    generate_map(map_w, map_h, seed);
-
     unsafe {
         POS_X = 2.5;
         POS_Y = 2.5;
@@ -1042,71 +1135,54 @@ pub fn init() {
         DIR_Y = 0.0;
         PLANE_X = 0.0;
         PLANE_Y = 0.66;
-
-        // Ensure player starts in an empty cell; if not, scan for one
-        let mut sx = POS_X as i32;
-        let mut sy = POS_Y as i32;
-        if map_at(sx, sy) != 0 {
-            let mw = MAP_W as i32;
-            let mh = MAP_H as i32;
-            'outer: for y in 1..(mh - 1) {
-                for x in 1..(mw - 1) {
-                    if map_at(x, y) == 0 {
-                        sx = x;
-                        sy = y;
-                        break 'outer;
-                    }
-                }
-            }
-            POS_X = sx as f32 + 0.5;
-            POS_Y = sy as f32 + 0.5;
-        }
-
-        // Initialize sprites and place wall lamps
-        place_wall_lamps(seed);
     }
+    // Generate a new random map on each init (seeded from Date.now())
+    new_map(0, 0, 0);
 
     render_scene();
 }
 
-#[wasm_bindgen]
-pub fn step(forward: f32, turn: f32, strafe: f32, jump: f32, dt: f32) {
-    // Helper: test if position is collision-free by checking a circle around it
-    fn is_position_clear(x: f32, y: f32, radius: f32) -> bool {
-        // Diamond-shaped collision detection using Manhattan distance.
-        // This creates a hitbox rotated 45° that's more forgiving at corners
-        // than a circle, allowing smooth sliding through diagonal corner gaps.
-        // A point (px, py) collides with wall at (wx, wy) if:
-        //   |px - closest_x| + |py - closest_y| < radius
+// Collision buffer in meters: the player stops this far before a wall
+const COLLIDE_RADIUS: f32 = 0.15;
 
-        let min_grid_x = (x - radius).floor() as i32;
-        let max_grid_x = (x + radius).ceil() as i32;
-        let min_grid_y = (y - radius).floor() as i32;
-        let max_grid_y = (y + radius).ceil() as i32;
+// Helper: test if position is collision-free by checking a circle around it
+fn is_position_clear(x: f32, y: f32, radius: f32) -> bool {
+    // Diamond-shaped collision detection using Manhattan distance.
+    // This creates a hitbox rotated 45° that's more forgiving at corners
+    // than a circle, allowing smooth sliding through diagonal corner gaps.
+    // A point (px, py) collides with wall at (wx, wy) if:
+    //   |px - closest_x| + |py - closest_y| < radius
 
-        for grid_y in min_grid_y..=max_grid_y {
-            for grid_x in min_grid_x..=max_grid_x {
-                if map_at(grid_x, grid_y) != 0 {
-                    // Found a wall cell at [grid_x, grid_x+1) x [grid_y, grid_y+1)
+    let min_grid_x = (x - radius).floor() as i32;
+    let max_grid_x = (x + radius).ceil() as i32;
+    let min_grid_y = (y - radius).floor() as i32;
+    let max_grid_y = (y + radius).ceil() as i32;
 
-                    // Find closest point on this wall cell to player position
-                    let closest_x = x.max(grid_x as f32).min((grid_x + 1) as f32);
-                    let closest_y = y.max(grid_y as f32).min((grid_y + 1) as f32);
+    for grid_y in min_grid_y..=max_grid_y {
+        for grid_x in min_grid_x..=max_grid_x {
+            if map_at(grid_x, grid_y) != 0 {
+                // Found a wall cell at [grid_x, grid_x+1) x [grid_y, grid_y+1)
 
-                    // Use Manhattan distance (diamond shape) for collision
-                    let dx = (x - closest_x).abs();
-                    let dy = (y - closest_y).abs();
-                    let manhattan_distance = dx + dy;
+                // Find closest point on this wall cell to player position
+                let closest_x = x.max(grid_x as f32).min((grid_x + 1) as f32);
+                let closest_y = y.max(grid_y as f32).min((grid_y + 1) as f32);
 
-                    if manhattan_distance < radius {
-                        return false; // Collision detected
-                    }
+                // Use Manhattan distance (diamond shape) for collision
+                let dx = (x - closest_x).abs();
+                let dy = (y - closest_y).abs();
+                let manhattan_distance = dx + dy;
+
+                if manhattan_distance < radius {
+                    return false; // Collision detected
                 }
             }
         }
-        true
     }
+    true
+}
 
+#[wasm_bindgen]
+pub fn step(forward: f32, turn: f32, strafe: f32, jump: f32, dt: f32) {
     // Detect collision and return the surface normal of the wall being hit.
     // Returns None if no collision, Some((nx, ny)) with the wall normal if collision.
     // For Manhattan offset: diagonal edges have normals like (±1/√2, ±1/√2)
@@ -1236,11 +1312,8 @@ pub fn step(forward: f32, turn: f32, strafe: f32, jump: f32, dt: f32) {
     // by dt so motion is framerate-independent.
     let move_speed = 2.5; // meters per second (forward/back)
     let rot_speed = 2.0; // radians per second
-                         // collision buffer in meters: player stops this far before wall
-                         // Reduced from 0.2 to 0.15 to allow tighter corner navigation
-    let collide_radius: f32 = 0.15;
-    // More realistic jump physics (m/s and m/s^2). Increase gravity
-    // to make the arc quicker while keeping a reasonable apex.
+                         // More realistic jump physics (m/s and m/s^2). Increase gravity
+                         // to make the arc quicker while keeping a reasonable apex.
     let jump_initial_v: f32 = 4.0; // m/s
     let gravity: f32 = 18.0; // m/s^2 (stronger for snappier arc)
 
@@ -1248,7 +1321,7 @@ pub fn step(forward: f32, turn: f32, strafe: f32, jump: f32, dt: f32) {
         if forward.abs() > 0.01 {
             let dx = DIR_X * move_speed * forward * dt;
             let dy = DIR_Y * move_speed * forward * dt;
-            let (new_x, new_y) = slide_move(POS_X, POS_Y, dx, dy, collide_radius);
+            let (new_x, new_y) = slide_move(POS_X, POS_Y, dx, dy, COLLIDE_RADIUS);
             POS_X = new_x;
             POS_Y = new_y;
         }
@@ -1256,7 +1329,7 @@ pub fn step(forward: f32, turn: f32, strafe: f32, jump: f32, dt: f32) {
         if strafe.abs() > 0.01 {
             let dx = PLANE_X * move_speed * strafe * dt;
             let dy = PLANE_Y * move_speed * strafe * dt;
-            let (new_x, new_y) = slide_move(POS_X, POS_Y, dx, dy, collide_radius);
+            let (new_x, new_y) = slide_move(POS_X, POS_Y, dx, dy, COLLIDE_RADIUS);
             POS_X = new_x;
             POS_Y = new_y;
         }
@@ -1342,77 +1415,253 @@ pub fn get_map_ptr() -> *const i32 {
     }
 }
 
+/// Seed of the current map: passing it to `regenerate_map` rebuilds the same map.
+#[wasm_bindgen]
+pub fn get_map_seed() -> u32 {
+    unsafe { MAP_SEED }
+}
+
 #[wasm_bindgen]
 pub fn regenerate_map(seed: u32) {
-    // seed==0 -> use Date.now()
-    let mut s = if seed == 0 { date_now() as u32 } else { seed };
-    let map_w = 8 + (lcg_next(&mut s) % 13) as usize; // 8..20
-    let map_h = 8 + (lcg_next(&mut s) % 9) as usize; // 8..16
-    generate_map(map_w, map_h, s);
-
-    unsafe {
-        // ensure player not inside wall
-        let mut sx = POS_X as i32;
-        let mut sy = POS_Y as i32;
-        if map_at(sx, sy) != 0 {
-            let mw = MAP_W as i32;
-            let mh = MAP_H as i32;
-            'outer3: for y in 1..(mh - 1) {
-                for x in 1..(mw - 1) {
-                    if map_at(x, y) == 0 {
-                        sx = x;
-                        sy = y;
-                        break 'outer3;
-                    }
-                }
-            }
-            POS_X = sx as f32 + 0.5;
-            POS_Y = sy as f32 + 0.5;
-        }
-    }
-
-    place_wall_lamps(s);
-
-    render_scene();
+    regenerate_map_with_size(0, 0, seed);
 }
 
 #[wasm_bindgen]
 pub fn regenerate_map_with_size(w: u32, h: u32, seed: u32) {
-    let mut s = if seed == 0 { date_now() as u32 } else { seed };
-    let map_w = if w == 0 {
-        8 + (lcg_next(&mut s) % 13) as usize
-    } else {
-        w as usize
-    };
-    let map_h = if h == 0 {
-        8 + (lcg_next(&mut s) % 9) as usize
-    } else {
-        h as usize
-    };
-    generate_map(map_w, map_h, s);
+    new_map(w as usize, h as usize, seed);
+    render_scene();
+}
 
-    unsafe {
-        // ensure player not inside wall
-        let mut sx = POS_X as i32;
-        let mut sy = POS_Y as i32;
-        if map_at(sx, sy) != 0 {
-            let mw = MAP_W as i32;
-            let mh = MAP_H as i32;
-            'outer4: for y in 1..(mh - 1) {
-                for x in 1..(mw - 1) {
-                    if map_at(x, y) == 0 {
-                        sx = x;
-                        sy = y;
-                        break 'outer4;
-                    }
-                }
-            }
-            POS_X = sx as f32 + 0.5;
-            POS_Y = sy as f32 + 0.5;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    // The renderer keeps its state in statics, so tests take turns.
+    static STATE: Mutex<()> = Mutex::new(());
+    fn lock() -> MutexGuard<'static, ()> {
+        STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Load a map from rows of '#' (wall) and '.' (open) and put the player at (x, y) facing -x.
+    fn load(rows: &[&str], x: f32, y: f32) {
+        let cells = rows
+            .iter()
+            .flat_map(|r| r.bytes().map(|c| (c == b'#') as i32));
+        unsafe {
+            MAP_W = rows[0].len();
+            MAP_H = rows.len();
+            WORLD_MAP_VEC = Some(cells.collect());
+            CEILING_MAP_VEC = Some(vec![0; rows.len() * rows[0].len()]);
+            SPRITES = None;
+            (POS_X, POS_Y) = (x, y);
+            (DIR_X, DIR_Y, PLANE_X, PLANE_Y) = (-1.0, 0.0, 0.0, 0.66);
+            (JUMP_OFFSET, JUMP_VY) = (0.0, 0.0);
         }
     }
 
-    place_wall_lamps(s);
+    fn frame() -> Vec<u8> {
+        render_scene();
+        unsafe { FRAMEBUFFER.to_vec() }
+    }
 
-    render_scene();
+    fn pixel(fb: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let i = (y * WIDTH + x) * 4;
+        [fb[i], fb[i + 1], fb[i + 2]]
+    }
+
+    fn white_sprite_texture() {
+        alloc_sprite_texture(8, 1);
+        unsafe { SPRITE_TEX_VEC = Some(vec![255; 8 * 4]) };
+    }
+
+    #[test]
+    fn walls_hide_sprites_behind_them() {
+        let _guard = lock();
+        white_sprite_texture();
+        load(&["#######", "#..#..#", "#######"], 5.5, 1.5);
+        let without = frame();
+        add_sprite(1.5, 1.5, 0, 1.0, 0.0, 8, 0.8);
+        assert!(frame() == without, "sprite is visible through the wall");
+    }
+
+    #[test]
+    fn sprites_in_front_of_walls_are_drawn() {
+        let _guard = lock();
+        white_sprite_texture();
+        load(&["#######", "#.....#", "#######"], 5.5, 1.5);
+        let without = frame();
+        add_sprite(1.5, 1.5, 0, 1.0, 0.0, 8, 0.8);
+        assert!(frame() != without, "sprite in the open is not drawn");
+    }
+
+    #[test]
+    fn lamps_hang_in_the_open_cell_they_face() {
+        let _guard = lock();
+        for seed in 1..200 {
+            new_map(0, 0, seed);
+            for s in unsafe { SPRITES.as_ref().unwrap() } {
+                assert_eq!(
+                    map_at(s.x as i32, s.y as i32),
+                    0,
+                    "seed {seed}: lamp inside a wall at {}, {}",
+                    s.x,
+                    s.y
+                );
+                let (wall_x, wall_y) = (s.x - s.orientation_x * 0.5, s.y - s.orientation_y * 0.5);
+                assert_eq!(
+                    map_at(wall_x as i32, wall_y as i32),
+                    1,
+                    "seed {seed}: lamp floats"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn player_can_move_after_the_map_changes() {
+        let _guard = lock();
+        for seed in 1..100 {
+            unsafe { (POS_X, POS_Y) = (2.95, 2.95) };
+            new_map(0, 0, seed);
+            let start = (get_pos_x(), get_pos_y());
+            let moved = (0..8).any(|_| {
+                rotate_by(std::f32::consts::FRAC_PI_4);
+                step(1.0, 0.0, 0.0, 0.0, 1.0 / 60.0);
+                (get_pos_x(), get_pos_y()) != start
+            });
+            assert!(moved, "seed {seed}: player is stuck at {start:?}");
+        }
+    }
+
+    #[test]
+    fn any_requested_map_size_gives_a_playable_map() {
+        let _guard = lock();
+        for (w, h) in [(1, 1), (2, 9), (3, 3), (4, 4), (9, 1), (100_000, 100_000)] {
+            for seed in 1..20 {
+                new_map(w, h, seed);
+                assert_eq!(
+                    map_at(get_pos_x() as i32, get_pos_y() as i32),
+                    0,
+                    "{w}x{h} seed {seed}: player is inside a wall"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn player_is_not_boxed_in() {
+        let _guard = lock();
+        let mut boxed = vec![];
+        for seed in 1..2000 {
+            unsafe { (POS_X, POS_Y) = (2.5, 2.5) };
+            new_map(0, 0, seed);
+            let mut seen = vec![(get_pos_x() as i32, get_pos_y() as i32)];
+            let mut i = 0;
+            while i < seen.len() {
+                let (x, y) = seen[i];
+                for c in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+                    if map_at(c.0, c.1) == 0 && !seen.contains(&c) {
+                        seen.push(c);
+                    }
+                }
+                i += 1;
+            }
+            if seen.len() < 9 {
+                boxed.push((seed, seen.len()));
+            }
+        }
+        assert!(
+            boxed.is_empty(),
+            "{} boxed: {:?}",
+            boxed.len(),
+            &boxed[..boxed.len().min(10)]
+        );
+    }
+
+    #[test]
+    fn wall_bottom_does_not_wrap_to_the_texture_top() {
+        let _guard = lock();
+        load(&["#######", "#.....#", "#######"], 5.5, 1.5);
+        // 1x4 texture: red top row, the rest green
+        unsafe {
+            WALL_TEX_VEC = Some(
+                [
+                    [255, 0, 0, 255],
+                    [0, 255, 0, 255],
+                    [0, 255, 0, 255],
+                    [0, 255, 0, 255],
+                ]
+                .concat(),
+            );
+        }
+        set_wall_texture_size(1, 4);
+        let fb = frame();
+        unsafe { WALL_TEX_VEC = None };
+        set_wall_texture_size(64, 64);
+        // lower half of the centre column: once the wall starts, no red
+        let red: Vec<usize> = (HEIGHT / 2..HEIGHT)
+            .filter(|&y| pixel(&fb, WIDTH / 2, y)[0] > pixel(&fb, WIDTH / 2, y)[1])
+            .collect();
+        assert!(
+            red.is_empty(),
+            "top texture row shows at screen rows {red:?}"
+        );
+    }
+
+    #[test]
+    fn sprite_without_rotation_frames_renders() {
+        let _guard = lock();
+        white_sprite_texture();
+        load(&["#######", "#.....#", "#######"], 5.5, 1.5);
+        add_sprite(1.5, 1.5, 0, 1.0, 0.0, 0, 0.8);
+        frame();
+    }
+
+    #[test]
+    fn sprite_touching_the_camera_does_not_fill_the_screen() {
+        let _guard = lock();
+        white_sprite_texture();
+        load(&["#######", "#.....#", "#.....#", "#######"], 5.5, 1.5);
+        let without = frame();
+        add_sprite(5.45, 1.5, 0, 1.0, 0.0, 8, 0.8);
+        assert!(frame() == without);
+    }
+
+    #[test]
+    fn wall_sprites_show_the_side_the_player_sees() {
+        let _guard = lock();
+        // One colour per half frame. Red is the side facing the wall, green faces the room.
+        alloc_sprite_texture(120, 40);
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        let (blue, white) = ([0, 0, 255, 255], [255, 255, 255, 255]);
+        let row = [red, green, blue, blue, white, white]
+            .map(|c| c.repeat(20))
+            .concat();
+        unsafe { SPRITE_TEX_VEC = Some(row.repeat(40)) };
+        let room = ["#######", "#.....#", "#.....#", "#.....#", "#######"];
+        // Colours left and right of the middle of a sprite at (2.5, 2.5), seen from x = 5.5
+        let view = |facing_x: f32, facing_y: f32| {
+            load(&room, 5.5, 2.5);
+            add_sprite(2.5, 2.5, 0, facing_x, facing_y, WALL_SPRITE_FRAMES, 0.8);
+            let fb = frame();
+            [-10, 10]
+                .map(|dx| pixel(&fb, (WIDTH as i32 / 2 + dx) as usize, HEIGHT / 2).map(|c| c > 60))
+        };
+        let (red, green) = ([true, false, false], [false, true, false]);
+        let (blue, white) = ([false, false, true], [true, true, true]);
+        assert_eq!(view(1.0, 0.0), [white, white], "front");
+        assert_eq!(view(1.0, 1.0), [blue, blue], "three-quarter");
+        // Facing -x, the player has +y on the right: a lamp facing +y has its wall on the left
+        assert_eq!(view(0.0, 1.0), [red, green], "wall on the left");
+        assert_eq!(view(0.0, -1.0), [green, red], "wall on the right");
+    }
+
+    #[test]
+    fn clock_seeds_differ() {
+        assert_ne!(
+            clock_seed(1_798_165_167_055.0),
+            clock_seed(1_798_165_168_055.0)
+        );
+    }
 }

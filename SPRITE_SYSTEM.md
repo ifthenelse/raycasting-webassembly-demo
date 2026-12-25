@@ -78,6 +78,9 @@ Add a sprite to the world.
 - `orientation_x`: X component of orientation vector (will be normalized)
 - `orientation_y`: Y component of orientation vector (will be normalized)
 - `num_frames`: Number of directional frames (typically 8)
+  - `3` means a wall-mounted sprite: side, three-quarter and front view, drawn with the wall on the
+    left. The renderer mirrors them when the wall is on the right. `assets/lamp-wall.webp` uses this
+    layout (3 frames of 512×1024 px).
 - `height`: Sprite height in world units (e.g., 0.8 for wall lamps)
 
 **Example:**

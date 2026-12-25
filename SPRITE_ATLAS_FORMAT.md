@@ -1,5 +1,9 @@
 # Sprite Atlas Format Guide
 
+> The bundled `assets/lamp-wall.webp` is a 3-frame wall sprite, not the 8-frame atlas described here
+> (see `num_frames` in [SPRITE_SYSTEM.md](SPRITE_SYSTEM.md)). To replace it with an 8-frame atlas,
+> also pass `8` instead of `WALL_SPRITE_FRAMES` in `place_wall_lamps()`.
+
 ## CRITICAL: Exact Angle Diagram
 
 Before creating or validating any sprite atlas, understand the exact rotation angles:
