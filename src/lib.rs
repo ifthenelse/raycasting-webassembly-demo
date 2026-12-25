@@ -850,8 +850,8 @@ pub fn set_sprite_texture_size(w: usize, h: usize) {
     unsafe {
         // Transparency comes from alpha. In an atlas without any, near-black pixels are transparent.
         let px = &mut SPRITE_TEX.base.px;
-        let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
-        for p in px.chunks_exact_mut(4) {
+        let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+        for p in px.as_chunks_mut::<4>().0 {
             if opaque && p[..3].iter().all(|&c| c <= 10) {
                 p[3] = 0;
             }
