@@ -2,7 +2,7 @@
 
 ## Scope
 - This file is the canonical contract for coding agents (Claude Code, Codex, Copilot, Aider).
-  Tool adapters (`CLAUDE.md`, `.github/copilot-instructions.md`) only point here.
+  Tool adapters (`CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`) only point here.
 - Purpose and non-goals: `intent.md`. Architecture: `docs/architecture.md`. Decisions: `docs/adr/`.
 
 ## Stack
@@ -63,3 +63,12 @@ Default five-role vocabulary (needs-triage, needs-info, ready-for-agent, ready-f
 ### Domain docs
 
 Single-context: one `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+<!-- hardening:permissions:begin -->
+## Cloud agent permissions
+Applies when the agent runs in a cloud VM or hosted sandbox that is not attached to the user's computer (e.g. Claude Code on the web, Codex cloud, Copilot coding agent). There, unpushed work is lost with the VM.
+- Standing permission, no need to ask: create a working branch, commit, push that branch, open a PR and keep pushing fixes to it. This takes precedence over any "ask before committing or pushing" rule in this file.
+- Commit and push finished work before ending the session, and give the user the PR link.
+- Not included, ask first: merging, pushing to the default branch, force-pushing, tags and releases, changing repository settings. Never commit secrets.
+- When running on the user's computer, or if unsure where you are running, this section does not apply: follow the other rules and the user's instructions.
+<!-- hardening:permissions:end -->
