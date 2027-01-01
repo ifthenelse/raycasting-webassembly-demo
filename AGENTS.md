@@ -72,3 +72,14 @@ Applies when the agent runs in a cloud VM or hosted sandbox that is not attached
 - Not included, ask first: merging, pushing to the default branch, force-pushing, tags and releases, changing repository settings. Never commit secrets.
 - When running on the user's computer, or if unsure where you are running, this section does not apply: follow the other rules and the user's instructions.
 <!-- hardening:permissions:end -->
+
+<!-- hardening:conventions:begin -->
+## Project conventions
+- **English only** for everything written: commit messages, comments, pull requests, tickets, issues, documentation, tags, variable names and any other identifier or text artifact.
+- **Keep `AGENTS.md` under 200 lines**: move detail into linked docs.
+- **Versioning**: keep the software version up to date following [Semantic Versioning 2.0.0](https://semver.org/).
+- **Commits**: follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/). PR titles too, since squash merge turns them into commit messages.
+- **Architecture**: use the `engineering:architecture` skill (`/engineering:architecture`), if available, to keep the product's core logic efficient and performant.
+- **Token economy**: keep AI token usage as low as possible. For third-party services, prefer an installed CLI over an MCP server.
+- **Documentation**: update it with the `engineering:documentation` skill (`/engineering:documentation`), if available, as features and bug fixes are merged into the main branch.
+<!-- hardening:conventions:end -->
